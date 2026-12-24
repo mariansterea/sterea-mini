@@ -67,7 +67,18 @@
 	function api(root, path, query, opts) {
 		var base = root.getAttribute('data-api');
 		var url = base + path + (query ? (base.indexOf('?') > -1 ? '&' : '?') + query : '');
-		return fetch(url, Object.assign({ credentials: 'same-origin', headers: { Accept: 'application/json' } }, opts || {}))
+		var options = Object.assign({ credentials: 'same-origin', headers: { Accept: 'application/json' } }, opts || {});
+		var ctrl = window.AbortController ? new AbortController() : null;
+		if (ctrl) options.signal = ctrl.signal;
+		// Fără limită, un server care nu răspunde lasă formularul blocat pe „Se încarcă…” / „Se trimite…”.
+		var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, options.method === 'POST' ? 60000 : 20000) : 0;
+		function offline() {
+			var err = new Error('Nu am putut lua legătura cu serverul. Verifică conexiunea la internet și încearcă din nou.');
+			err.code = 'network';
+			throw err;
+		}
+		return fetch(url, options)
+			.then(function (r) { clearTimeout(timer); return r; }, function () { clearTimeout(timer); offline(); })
 			.then(function (r) {
 				return r.json().catch(function () { return {}; }).then(function (data) {
 					if (!r.ok) {
@@ -80,15 +91,55 @@
 			});
 	}
 
+	function post(root, path, data) {
+		return api(root, path, '', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(data) });
+	}
+
+	/** Cod unic al formularului: aceeași rezervare trimisă de două ori nu se salvează de două ori. */
+	function requestId() {
+		var out = '', i;
+		try {
+			var a = new Uint8Array(16);
+			window.crypto.getRandomValues(a);
+			for (i = 0; i < a.length; i++) out += (a[i] < 16 ? '0' : '') + a[i].toString(16);
+		} catch (e) {
+			while (out.length < 32) out += Math.random().toString(36).slice(2);
+			out = out.slice(0, 32);
+		}
+		return out;
+	}
+
+	function smooth() {
+		return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+	}
+
+	/** Butoane-opțiuni (role=radio): săgețile mută alegerea, Tab intră și iese din grup o singură dată. */
+	function radios(group) {
+		var all = [].slice.call(group.querySelectorAll('[role=radio]:not([disabled])'));
+		var on = all.filter(function (b) { return b.getAttribute('aria-checked') === 'true'; })[0] || all[0];
+		all.forEach(function (b) { b.setAttribute('tabindex', b === on ? '0' : '-1'); });
+		group.addEventListener('keydown', function (ev) {
+			var step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[ev.key], i = all.indexOf(document.activeElement);
+			if (!step || i < 0 || all.length < 2) return;
+			ev.preventDefault();
+			var to = all[(i + step + all.length) % all.length];
+			to.focus();
+			to.click();
+		});
+		return group;
+	}
+
 	function gcalLink(theme, date, time) {
+		// Ora ședinței e ora locală a studioului, indiferent de fusul orar al telefonului clientului.
 		var p = date.split('-'), t = time.split(':');
-		var start = new Date(+p[0], +p[1] - 1, +p[2], +t[0], +t[1]);
+		var start = new Date(Date.UTC(+p[0], +p[1] - 1, +p[2], +t[0], +t[1]));
 		var end = new Date(start.getTime() + (theme.duration || 30) * 60000);
-		function fmt(d) { return d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, ''); }
+		function fmt(d) { return d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, ''); }
 		var q = {
 			action: 'TEMPLATE',
 			text: theme.title,
 			dates: fmt(start) + '/' + fmt(end),
+			ctz: theme.tz || 'Europe/Bucharest',
 			location: [theme.location, theme.address].filter(Boolean).join(', ')
 		};
 		return 'https://calendar.google.com/calendar/render?' + Object.keys(q).map(function (k) { return k + '=' + encodeURIComponent(q[k]); }).join('&');
@@ -99,7 +150,11 @@
 	function App(root, cfg, theme) {
 		this.root = root;
 		this.cfg = cfg;
-		this.el = h('section', { class: 'stm-card' });
+		this.el = h('section', { class: 'stm-card', 'aria-label': theme.title });
+		// Anunțuri scurte pentru cititoarele de ecran (nu tot formularul, la fiecare click).
+		this.live = h('div', { class: 'stm-sr', role: 'status' });
+		this.req = requestId();
+		this.wait = { name: '', email: '', consent: false };
 		this.theme = theme;
 		this.uid = 'stm' + (++uid);
 		this.step = 0;
@@ -107,7 +162,7 @@
 		// Mod „cadou”: aceeași ședință, dar se comandă un card cadou în loc de o oră (destinatarul alege ora).
 		// Merge și când nu mai sunt ore libere, dar nu pentru un eveniment închis sau fără zile viitoare.
 		this.giftOn = !!(cfg.gift && theme.open && theme.days.length && theme.packages.some(priced));
-		this.mode = this.giftOn && (cfg.giftFirst || !this.bookable()) ? 'gift' : 'book';
+		this.mode = this.giftOn && (cfg.giftFirst || !(this.bookable() || this.canWait())) ? 'gift' : 'book';
 		var occ = cfg.occasions || ['Cu drag'];
 		var occDefault = XMAS.test(theme.title) && occ.indexOf('Crăciun') > -1 ? 'Crăciun' : (occ.indexOf('Cu drag') > -1 ? 'Cu drag' : occ[0]);
 		this.gift = { occasion: occDefault, to: '', from: '', message: '', remail: '', sendAt: '' };
@@ -128,18 +183,42 @@
 		return api(this.root, '/themes', 'id=' + this.theme.id + '&_=' + Date.now()).then(function (data) {
 			var fresh = (data.themes || [])[0];
 			if (!fresh) return;
+			// Pachetele au putut fi schimbate din admin: alegerea se păstrează după nume, nu după poziție.
+			var was = self.pkg();
 			self.theme = fresh;
+			if (was) {
+				var same = fresh.packages.filter(function (p) { return p.name === was.name; })[0];
+				self.sel.pkg = same ? same.id : null;
+				if (!same) {
+					// Fără pachet nu se poate continua: înapoi la primul pas.
+					self.step = 0;
+					self.alert = 'Pachetele s-au schimbat între timp. Alege din nou pachetul.';
+				}
+				if (!same || same.price !== was.price) { self.coupon = null; self.couponMsg = ''; }
+				if (same && same.price !== was.price) self.alert = 'Prețul pachetului s-a schimbat: ' + priceLabel(same.price) + '.';
+			}
+			if (self.sel.date && !self.day(self.sel.date)) {
+				self.sel.date = null; self.sel.time = null; // ziua a fost scoasă din program
+				self.alert = self.alert || 'Ziua aleasă nu mai este disponibilă. Alege alta.';
+			}
 			if (self.sel.date && self.sel.time && !self.isFree(self.sel.date, self.sel.time)) {
 				self.sel.time = null;
 				self.alert = 'Ora aleasă nu mai este disponibilă. Alege alta.';
 			}
+			var back = !self.isGift() && self.step > 1 && self.step < 4 && !self.done(1);
+			if (back) self.step = 1; // datele scrise rămân completate
 			self.render();
+			if (back) self.focusHead();
 		}).catch(function () { /* păstrăm programul deja încărcat */ });
 	};
 
 	App.prototype.bookable = function () {
 		var t = this.theme;
 		return !!(t.open && t.days.some(function (d) { return d.slots.some(function (s) { return s.state === 'free'; }); }));
+	};
+	/** Eveniment complet, cu listă de așteptare activă pe site-ul principal. */
+	App.prototype.canWait = function () {
+		return !!(this.cfg.wait && this.theme.full && !this.bookable());
 	};
 	App.prototype.isGift = function () { return this.mode === 'gift'; };
 	App.prototype.steps = function () { return this.isGift() ? GIFT_STEPS : STEPS; };
@@ -155,7 +234,7 @@
 	};
 	App.prototype.setMode = function (mode) {
 		if (mode === this.mode) return;
-		if (mode === 'book' && !this.bookable()) return;
+		if (mode === 'book' && !this.bookable() && !this.canWait()) return;
 		if (mode === 'gift' && !this.giftOn) return;
 		this.mode = mode;
 		this.coupon = null; this.couponMsg = '';
@@ -214,18 +293,42 @@
 	App.prototype.go = function (i) {
 		this.alert = '';
 		this.errors = {};
+		if (i > 1 && !this.done(1)) i = 1;
 		this.step = i;
 		if (i === 1 && !this.isGift()) this.reload();
 		this.render();
+		this.focusHead();
 		if (window.innerWidth < 720) {
 			var top = this.el.getBoundingClientRect().top + window.pageYOffset - 16;
-			window.scrollTo({ top: top, behavior: 'smooth' });
+			window.scrollTo({ top: top, behavior: smooth() });
 		}
+	};
+	App.prototype.focusHead = function () {
+		var el = this.el.querySelector('h3');
+		if (!el) return;
+		el.setAttribute('tabindex', '-1');
+		el.focus({ preventScroll: true });
+	};
+	App.prototype.focusError = function () {
+		var el = this.el.querySelector('[aria-invalid=true]');
+		if (!el) { this.focusHead(); return; }
+		el.focus({ preventScroll: true });
+		(el.closest('.stm-field') || el).scrollIntoView({ behavior: smooth(), block: 'center' });
+	};
+	App.prototype.say = function (text) { this.live.textContent = text; };
+	/** Ecranul final: rezervare trimisă sau card comandat. */
+	App.prototype.finish = function (res) {
+		this.busy = false;
+		this.result = res;
+		this.step = 4;
+		this.render();
+		this.focusHead();
+		this.el.scrollIntoView({ behavior: smooth(), block: 'start' });
 	};
 
 	App.prototype.next = function () {
-		if (this.step === 1 && this.isGift() && !this.validateGift()) { this.render(); return; }
-		if (this.step === 2 && !this.validate()) { this.render(); return; }
+		if (this.step === 1 && this.isGift() && !this.validateGift()) { this.render(); this.focusError(); return; }
+		if (this.step === 2 && !this.validate()) { this.render(); this.focusError(); return; }
 		if (this.step === 3) { this.submit(); return; }
 		this.go(this.step + 1);
 	};
@@ -262,23 +365,19 @@
 		this.alert = '';
 		this.render();
 		var data = {
-			kind: 'package', theme: this.theme.id, package: s.pkg,
+			kind: 'package', theme: this.theme.id, package: s.pkg, package_name: (this.pkg() || {}).name || '', package_price: (this.pkg() || {}).price || '',
 			occasion: g.occasion, to: g.to.trim(), from: g.from.trim(), message: g.message.trim(),
 			buyer_name: (s.first.trim() + ' ' + s.last.trim()).trim(), buyer_email: s.email.trim(), buyer_phone: s.phone.trim(),
 			recipient_email: g.remail.trim(), send_at: g.remail.trim() ? g.sendAt : '',
 			consent: s.consent ? '1' : '', website: this.hp ? this.hp.value : ''
 		};
-		api(this.root, '/giftcard', '', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(data) })
-			.then(function (res) {
-				self.busy = false;
-				self.result = res;
-				self.step = 4;
-				self.render();
-				self.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-			})
+		post(this.root, '/giftcard', data)
+			.then(function (res) { self.finish(res); })
 			.catch(function (err) {
 				self.busy = false;
 				self.alert = err.message;
+				if (err.code === 'network') self.alert = 'Nu am primit răspuns de la server. Verifică emailul înainte să trimiți din nou: se poate ca prima comandă să fi ajuns.';
+				if (err.code === 'stm_gift_package') self.reload();
 				// Eroarea de la server (și de pe site-ul principal, în modul remote) ajunge lângă câmpul ei.
 				var map = {
 					stm_gift_theme: [0, ''], stm_gift_package: [0, ''],
@@ -289,13 +388,16 @@
 				self.errors = {};
 				if (m) { self.step = m[0]; if (m[1]) { self.errors[m[1]] = err.message; self.alert = ''; } }
 				self.render();
+				if (m) self.focusError();
 			});
 	};
 
 	App.prototype.submit = function () {
 		var self = this, s = this.sel;
 		if (this.isGift()) { this.submitGift(); return; }
-		if (this.busy) return;
+		if (this.busy || this.couponBusy) return;
+		// Cod scris, dar fără „Aplică”: îl aplicăm și arătăm noul total, nu rezervăm pe ascuns la preț întreg.
+		if (!this.coupon && s.coupon.trim() && document.getElementById(this.uid + '-coupon')) { this.applyCoupon(true); return; }
 		this.busy = true;
 		this.alert = '';
 		this.render();
@@ -304,6 +406,9 @@
 			date: s.date,
 			time: s.time,
 			package: s.pkg,
+			package_name: (this.pkg() || {}).name || '',
+			package_price: (this.pkg() || {}).price || '',
+			req: this.req,
 			name: (s.first.trim() + ' ' + s.last.trim()).trim(),
 			phone: s.phone.trim(),
 			email: s.email.trim(),
@@ -314,30 +419,57 @@
 			source: this.cfg.source || '',
 			website: this.hp ? this.hp.value : ''
 		};
-		api(this.root, '/book', '', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(data) })
-			.then(function (res) {
-				self.busy = false;
-				self.result = res;
-				self.step = 4;
-				self.render();
-				self.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-			})
+		post(this.root, '/book', data)
+			.then(function (res) { self.finish(res); })
 			.catch(function (err) {
 				self.busy = false;
 				self.alert = err.message;
 				var code = err.code || '';
-				if (code === 'stm_taken' || code === 'stm_closed' || code === 'stm_slot') { self.sel.time = null; self.step = 1; self.reload(); }
-				else if (code === 'stm_package') self.step = 0;
+				if (code === 'network' || code === 'stm_remote') {
+					// Cererea a putut ajunge la server fără ca răspunsul să mai vină înapoi.
+					self.alert = self.cfg.safeRetry
+						? 'Nu am primit răspuns de la server. Apasă din nou „Trimite rezervarea”: dacă prima cerere a ajuns, nu se face o a doua rezervare.'
+						: 'Nu am primit răspuns de la server. Verifică emailul înainte să trimiți din nou: se poate ca prima cerere să fi ajuns.';
+				}
+				else if (code === 'stm_taken' || code === 'stm_closed' || code === 'stm_slot') { self.sel.time = null; self.step = 1; self.reload(); }
+				else if (code === 'stm_package') { self.step = 0; self.sel.pkg = null; self.reload(); }
 				else if (code === 'stm_coupon') { self.coupon = null; self.sel.coupon = ''; self.couponMsg = err.message; self.alert = ''; }
 				else if (code === 'stm_name') { self.step = 2; self.errors.first = err.message; }
 				else if (code === 'stm_phone' || code === 'stm_email' || code === 'stm_consent') { self.step = 2; self.errors[code.slice(4)] = err.message; }
+				var moved = self.step !== 3;
+				if (self.step === 2) self.alert = '';
 				self.render();
+				if (moved) self.focusError();
 			});
 	};
 
 	/* ---------- Randare ---------- */
 
+	/**
+	 * Redesenează cardul și lasă focusul (și cursorul) unde era: altfel, după fiecare alegere,
+	 * cine folosește tastatura ar porni din nou de la începutul paginii.
+	 */
 	App.prototype.render = function () {
+		var act = document.activeElement, key = '', pos = null;
+		if (act && this.el.contains(act)) {
+			key = act.id || act.getAttribute('data-k') || 'head';
+			try { pos = act.selectionStart; } catch (e) { pos = null; }
+		}
+		this.draw();
+		if (!key) return;
+		var to = [].filter.call(this.el.querySelectorAll('[id],[data-k]'), function (x) { return (x.id || x.getAttribute('data-k')) === key && !x.disabled; })[0];
+		if (!to) {
+			// Butonul s-a dezactivat între timp (ultima lună, numărul maxim): perechea lui sau titlul pasului.
+			var code = this.uid + '-coupon';
+			var twin = key === code ? 'drop' : { prev: 'next', next: 'prev', less: 'more', more: 'less', apply: code, drop: code }[key];
+			to = twin && (this.el.querySelector('[data-k="' + twin + '"]:not([disabled])') || document.getElementById(twin));
+		}
+		if (!to) { this.focusHead(); return; }
+		to.focus({ preventScroll: true });
+		if (typeof pos === 'number') { try { to.setSelectionRange(pos, pos); } catch (e) { /* email, dată */ } }
+	};
+
+	App.prototype.draw = function () {
 		var self = this, t = this.theme;
 		this.el.innerHTML = '';
 		var bookable = this.bookable();
@@ -348,13 +480,15 @@
 			return;
 		}
 		if (!bookable && !this.isGift()) {
+			var canWait = this.canWait();
 			this.el.className = 'stm-card stm-card--closed';
 			this.el.appendChild(h('div', { class: 'stm-closed' }, [
-				h('strong', { text: t.title }),
-				h('p', { text: !t.days.length ? 'Nu mai sunt date disponibile pentru acest eveniment.' : 'Toate locurile sunt rezervate sau rezervările s-au închis. Scrie-ne și te anunțăm dacă se eliberează un loc.' }),
-				this.giftOn ? h('p', { class: 'stm-closed-gift' }, [
+				h('h3', { text: t.title }),
+				this.waitDone ? null : h('p', { text: canWait ? 'Toate locurile sunt rezervate.' : !t.days.length ? 'Nu mai sunt date disponibile pentru acest eveniment.' : 'Toate locurile sunt rezervate sau rezervările s-au închis. Scrie-ne și te anunțăm dacă se eliberează un loc.' }),
+				canWait ? this.renderWait() : null,
+				this.giftOn ? h('div', { class: 'stm-closed-gift' }, [
 					'Poți oferi în continuare ședința cadou: cel care primește cardul își alege ora când se eliberează un loc.',
-					h('button', { type: 'button', class: 'stm-btn', text: this.giftTitle(), onclick: function () { self.step = 0; self.alert = ''; self.setMode('gift'); } })
+					h('button', { type: 'button', class: 'stm-btn', text: this.giftTitle(), onclick: function () { self.step = 0; self.alert = ''; self.setMode('gift'); self.focusHead(); } })
 				]) : null
 			]));
 			return;
@@ -363,14 +497,14 @@
 		var body = [this.renderPackage, this.isGift() ? this.renderGift : this.renderWhen, this.renderInfo, this.renderConfirm][this.step].call(this);
 		var canNext = this.done(this.step) || (this.step === 1 && this.isGift()) || this.step === 2 || this.step === 3;
 		var head = h('div', { class: 'stm-head' }, [
-			this.step > 0 ? h('button', { class: 'stm-back', type: 'button', 'aria-label': 'Pasul anterior', html: '&#8249;', onclick: function () { self.go(self.step - 1); } }) : null,
+			this.step > 0 ? h('button', { class: 'stm-back', type: 'button', 'data-k': 'back', 'aria-label': 'Pasul anterior', html: '&#8249;', onclick: function () { self.go(self.step - 1); } }) : null,
 			h('h3', { text: this.steps()[this.step].label })
 		]);
 		var foot = h('div', { class: 'stm-foot' }, [
 			this.step === 3 ? h('span', { class: 'stm-foot-note', text: this.isGift() ? 'Detaliile de plată vin pe email.' : 'Plata se face la fața locului.' }) : null,
 			this.step > 0 ? h('button', { class: 'stm-btn stm-btn-ghost', type: 'button', text: 'Înapoi', onclick: function () { self.go(self.step - 1); } }) : null,
 			h('button', {
-				class: 'stm-btn', type: 'button', disabled: !canNext || this.busy,
+				class: 'stm-btn', type: 'button', 'data-k': 'go', disabled: !canNext || this.busy,
 				text: this.step === 3 ? (this.busy ? 'Se trimite…' : (this.isGift() ? 'Comandă cardul cadou' : 'Trimite rezervarea')) : 'Continuă',
 				onclick: function () { self.next(); }
 			})
@@ -393,12 +527,12 @@
 			return h('li', null, [h('button', {
 				type: 'button',
 				class: 'stm-step' + (active ? ' is-active' : '') + (done ? ' is-done' : ''),
-				disabled: !canClick,
+				disabled: !canClick, 'aria-current': active ? 'step' : null,
 				onclick: function () { if (canClick) self.go(i); }
 			}, [
 				h('span', { class: 'stm-step-num', text: String(i + 1) }),
 				h('span', { class: 'stm-step-label' }, [st.label, self.subLabel(i) ? h('span', { class: 'stm-step-sub', text: self.subLabel(i) }) : null]),
-				h('span', { class: 'stm-step-check' })
+				h('span', { class: 'stm-step-check', 'aria-hidden': 'true' })
 			])]);
 		});
 		var phone = (this.cfg.phone || '').trim();
@@ -414,31 +548,31 @@
 		var meta = [];
 		if (t.duration) meta.push(t.duration + ' min');
 		if (t.location) meta.push(t.location + (t.address ? ', ' + t.address : ''));
-		var intro = h('div', { class: 'stm-intro' }, [
-			t.image ? h('img', { src: t.image, alt: '', loading: 'lazy' }) : h('span'),
+		var intro = h('div', { class: 'stm-intro' + (t.image ? '' : ' stm-intro--text') }, [
+			t.image ? h('img', { src: t.image, alt: '', loading: 'lazy' }) : null,
 			h('div', null, [
 				h('p', { class: 'stm-intro-title', text: t.title }),
 				h('p', { class: 'stm-intro-meta' }, [meta.join(' · '), t.map_url ? ' · ' : null, t.map_url ? h('a', { href: t.map_url, target: '_blank', rel: 'noopener', text: 'hartă' }) : null])
 			])
 		]);
 		var desc = t.content ? h('div', { class: 'stm-intro-desc', html: t.content }) : null;
-		var gift = this.isGift(), canBook = this.bookable();
-		var choice = this.giftOn ? h('div', { class: 'stm-mode', role: 'radiogroup', 'aria-label': 'Pentru cine este ședința' }, [
-			h('button', { type: 'button', role: 'radio', 'aria-checked': gift ? 'false' : 'true', disabled: !canBook, class: 'stm-mode-opt' + (gift ? '' : ' is-selected'), onclick: function () { self.setMode('book'); } }, [
+		var gift = this.isGift(), canBook = this.bookable(), canWait = this.canWait();
+		var choice = this.giftOn ? radios(h('div', { class: 'stm-mode', role: 'radiogroup', 'aria-label': 'Pentru cine este ședința' }, [
+			h('button', { type: 'button', role: 'radio', 'data-k': 'mode-book', 'aria-checked': gift ? 'false' : 'true', disabled: !canBook && !canWait, class: 'stm-mode-opt' + (gift ? '' : ' is-selected'), onclick: function () { self.setMode('book'); } }, [
 				h('span', { class: 'stm-mode-icon', html: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>' }),
-				h('span', { class: 'stm-mode-text' }, [h('strong', { text: 'Rezerv pentru noi' }), h('span', { text: canBook ? 'alegi acum ziua și ora' : 'nu mai sunt ore libere momentan' })])
+				h('span', { class: 'stm-mode-text' }, [h('strong', { text: 'Rezerv pentru noi' }), h('span', { text: canBook ? 'alegi acum ziua și ora' : canWait ? 'complet acum: te anunțăm când se eliberează un loc' : 'nu mai sunt ore libere momentan' })])
 			]),
-			h('button', { type: 'button', role: 'radio', 'aria-checked': gift ? 'true' : 'false', class: 'stm-mode-opt' + (gift ? ' is-selected' : ''), onclick: function () { self.setMode('gift'); } }, [
+			h('button', { type: 'button', role: 'radio', 'data-k': 'mode-gift', 'aria-checked': gift ? 'true' : 'false', class: 'stm-mode-opt' + (gift ? ' is-selected' : ''), onclick: function () { self.setMode('gift'); } }, [
 				h('span', { class: 'stm-mode-icon', html: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="9.5" width="17" height="11" rx="1.5"/><path d="M2.5 6.5h19v3h-19zM12 6.5v14M12 6.5C10.5 3 6.5 3 7 5.4c.3 1.4 3 1.1 5 1.1zm0 0c1.5-3.5 5.5-3.5 5-1.1-.3 1.4-3 1.1-5 1.1z"/></svg>' }),
 				h('span', { class: 'stm-mode-text' }, [h('strong', { text: this.giftTitle() }), h('span', { text: 'card personalizat, primit pe email' })])
 			])
-		]) : null;
+		])) : null;
 		// Modelul cardului sub opțiunea „Oferă cadou” (în afara grupului de opțiuni), pe toată lățimea coloanei, cu textul dedesubt.
 		var thumb = this.giftOn && this.cfg.model ? h('figure', { class: 'stm-mode-model' }, [this.modelImg('', '(max-width: 640px) 100vw, 380px'), h('figcaption', { text: 'Așa arată cardul cadou' })]) : null;
 		var list = gift ? t.packages.filter(priced) : t.packages;
-		var packages = h('div', { class: 'stm-packages', role: 'radiogroup' }, list.map(function (p) {
+		var packages = radios(h('div', { class: 'stm-packages', role: 'radiogroup', 'aria-labelledby': this.uid + '-lpkg' }, list.map(function (p) {
 			return h('button', {
-				type: 'button', role: 'radio', 'aria-checked': s.pkg === p.id ? 'true' : 'false',
+				type: 'button', role: 'radio', 'data-k': 'pkg-' + p.id, 'aria-checked': s.pkg === p.id ? 'true' : 'false',
 				class: 'stm-package' + (s.pkg === p.id ? ' is-selected' : ''),
 				onclick: function () { s.pkg = p.id; self.coupon = null; self.couponMsg = ''; self.render(); }
 			}, [
@@ -446,18 +580,18 @@
 				h('span', null, [h('div', { class: 'stm-package-name', text: p.name }), p.desc ? h('div', { class: 'stm-package-desc', text: p.desc }) : null]),
 				h('span', { class: 'stm-package-price', text: priceLabel(p.price) })
 			]);
-		}));
+		})));
 		var people = t.max_people > 1 && !gift ? h('div', null, [
-			h('label', { class: 'stm-label', text: 'Câte persoane apar în poze?' }),
-			h('div', { class: 'stm-stepper' }, [
-				h('button', { type: 'button', text: '−', disabled: s.people <= 1, 'aria-label': 'Mai puține', onclick: function () { s.people = Math.max(1, s.people - 1); self.render(); } }),
+			h('div', { class: 'stm-label', id: this.uid + '-lppl', text: 'Câte persoane apar în poze?' }),
+			h('div', { class: 'stm-stepper', role: 'group', 'aria-labelledby': this.uid + '-lppl' }, [
+				h('button', { type: 'button', 'data-k': 'less', text: '−', disabled: s.people <= 1, 'aria-label': 'Mai puține', onclick: function () { s.people = Math.max(1, s.people - 1); self.render(); self.say(s.people + (s.people === 1 ? ' persoană' : ' persoane')); } }),
 				h('output', { text: String(s.people) }),
-				h('button', { type: 'button', text: '+', disabled: s.people >= t.max_people, 'aria-label': 'Mai multe', onclick: function () { s.people = Math.min(t.max_people, s.people + 1); self.render(); } })
+				h('button', { type: 'button', 'data-k': 'more', text: '+', disabled: s.people >= t.max_people, 'aria-label': 'Mai multe', onclick: function () { s.people = Math.min(t.max_people, s.people + 1); self.render(); self.say(s.people + ' persoane'); } })
 			]),
 			h('p', { class: 'stm-hint', text: 'Maximum ' + t.max_people + ' persoane la o ședință.' })
 		]) : null;
 		return h('div', null, [intro, desc, choice, thumb,
-			h('label', { class: 'stm-label' }, [h('span', { class: 'req', text: '*' }), gift ? 'Alege pachetul pe care îl oferi:' : 'Alege pachetul:']), packages, people,
+			h('div', { class: 'stm-label', id: this.uid + '-lpkg' }, [h('span', { class: 'req', 'aria-hidden': 'true', text: '*' }), gift ? 'Alege pachetul pe care îl oferi:' : 'Alege pachetul:']), packages, people,
 			gift ? h('p', { class: 'stm-hint', text: 'Cel care primește cardul își alege singur ziua și ora, cu codul de pe card.' }) : null]);
 	};
 
@@ -469,17 +603,17 @@
 		var cur = v.y + '-' + pad(v.m + 1);
 		var prevKey = keys.filter(function (k) { return k < cur; }).pop();
 		var nextKey = keys.filter(function (k) { return k > cur; })[0];
-		function setMonth(k) { var p = k.split('-'); self.view = { y: +p[0], m: +p[1] - 1 }; self.render(); }
+		function setMonth(k) { var p = k.split('-'); self.view = { y: +p[0], m: +p[1] - 1 }; self.render(); self.say(MONTHS[self.view.m] + ' ' + self.view.y); }
 
 		var head = h('div', { class: 'stm-cal-head' }, [
 			h('span', { class: 'stm-cal-month', text: MONTHS[v.m] + ' ' + v.y }),
 			h('div', { class: 'stm-cal-nav' }, [
-				h('button', { type: 'button', html: '&#8249;', 'aria-label': 'Luna anterioară', disabled: !prevKey, onclick: function () { setMonth(prevKey); } }),
-				h('button', { type: 'button', html: '&#8250;', 'aria-label': 'Luna următoare', disabled: !nextKey, onclick: function () { setMonth(nextKey); } })
+				h('button', { type: 'button', 'data-k': 'prev', html: '&#8249;', 'aria-label': 'Luna anterioară', disabled: !prevKey, onclick: function () { setMonth(prevKey); } }),
+				h('button', { type: 'button', 'data-k': 'next', html: '&#8250;', 'aria-label': 'Luna următoare', disabled: !nextKey, onclick: function () { setMonth(nextKey); } })
 			])
 		]);
 
-		var cells = WEEKDAYS.map(function (w) { return h('div', { class: 'stm-cal-wd', text: w }); });
+		var cells = WEEKDAYS.map(function (w) { return h('div', { class: 'stm-cal-wd', 'aria-hidden': 'true', text: w }); });
 		var first = new Date(v.y, v.m, 1), offset = (first.getDay() + 6) % 7, dim = new Date(v.y, v.m + 1, 0).getDate();
 		for (var i = 0; i < offset; i++) cells.push(h('div', { class: 'stm-day is-other' }));
 		for (var d = 1; d <= dim; d++) {
@@ -489,10 +623,10 @@
 				var n = day ? day.slots.filter(function (x) { return x.state === 'free'; }).length : 0;
 				var cls = 'stm-day' + (n ? ' is-free' : day ? ' is-full' : '') + (s.date === date ? ' is-selected' : '');
 				cells.push(h('button', {
-					type: 'button', class: cls, disabled: !n, text: String(d),
-					'aria-label': day ? day.label + ', ' + (n ? n + ' locuri libere' : 'complet') : null,
+					type: 'button', class: cls, disabled: !n, text: String(d), 'data-k': 'day-' + date,
+					'aria-label': day ? day.label + ', ' + (n ? (n === 1 ? 'un loc liber' : n + ' locuri libere') : 'complet') : null,
 					'aria-pressed': s.date === date ? 'true' : 'false',
-					onclick: function () { s.date = date; s.time = null; self.alert = ''; self.render(); self.scrollToSlots(); }
+					onclick: function () { s.date = date; s.time = null; self.alert = ''; self.render(); self.say(day.label + ': orele libere sunt sub calendar.'); self.scrollToSlots(); }
 				}));
 			})(d);
 		}
@@ -502,13 +636,15 @@
 		if (s.date) {
 			var day = this.day(s.date);
 			slots = h('div', { class: 'stm-slots-wrap' }, [
-				h('div', { class: 'stm-slots-title', text: this.dayLabel(s.date) }),
-				h('div', { class: 'stm-slots' }, day.slots.map(function (sl) {
-					var free = sl.state === 'free';
+				h('div', { class: 'stm-slots-title', id: this.uid + '-lslots', text: this.dayLabel(s.date) }),
+				h('div', { class: 'stm-slots', role: 'group', 'aria-labelledby': this.uid + '-lslots' }, day.slots.map(function (sl) {
+					var free = sl.state === 'free', range = sl.time + ' – ' + addMinutes(sl.time, t.duration);
 					return h('button', {
 						type: 'button', class: 'stm-slot' + (s.time === sl.time ? ' is-selected' : ''), disabled: !free,
 						title: free ? '' : (sl.state === 'taken' ? 'Ocupat' : 'Închis'),
-						text: sl.time + ' – ' + addMinutes(sl.time, t.duration),
+						'data-k': 'slot-' + sl.time, 'aria-pressed': s.time === sl.time ? 'true' : 'false',
+						'aria-label': free ? null : range + ', ' + (sl.state === 'taken' ? 'ocupat' : 'închis'),
+						text: range,
 						onclick: function () { s.time = sl.time; self.render(); }
 					});
 				})),
@@ -521,18 +657,20 @@
 	};
 	App.prototype.scrollToSlots = function () {
 		var el = this.el.querySelector('.stm-slots-wrap');
-		if (el && window.innerWidth < 720) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+		if (el && window.innerWidth < 720) el.scrollIntoView({ behavior: smooth(), block: 'start' });
 	};
 
 	App.prototype.renderGift = function () {
 		var self = this, g = this.gift, e = this.errors, occ = this.cfg.occasions || ['Cu drag'], id = this.uid;
 		function field(key, label, input, wide, required, hint) {
 			input.id = id + '-' + key;
+			if (required) input.setAttribute('aria-required', 'true');
+			if (e[key]) { input.setAttribute('aria-invalid', 'true'); input.setAttribute('aria-describedby', input.id + '-err'); }
 			return h('div', { class: 'stm-field' + (wide ? ' is-wide' : '') + (e[key] ? ' has-error' : '') }, [
-				h('label', { class: 'stm-label', for: input.id }, [required ? h('span', { class: 'req', text: '*' }) : null, label]),
+				h('label', { class: 'stm-label', for: input.id }, [required ? h('span', { class: 'req', 'aria-hidden': 'true', text: '*' }) : null, label]),
 				input,
 				hint ? h('p', { class: 'stm-hint', text: hint }) : null,
-				e[key] ? h('div', { class: 'stm-error', text: e[key] }) : null
+				e[key] ? h('div', { class: 'stm-error', id: input.id + '-err', text: e[key] }) : null
 			]);
 		}
 		function input(prop, attrs, key) {
@@ -546,6 +684,7 @@
 						var wrap = ev.target.closest('.stm-field'), msg = wrap && wrap.querySelector('.stm-error');
 						if (wrap) wrap.classList.remove('has-error');
 						if (msg) msg.remove();
+						ev.target.removeAttribute('aria-invalid');
 					}
 					if (prop === 'message') { var c = self.el.querySelector('.stm-count'); if (c) c.textContent = (150 - g.message.length) + ' caractere rămase'; }
 					if (prop === 'remail') { var d = self.el.querySelector('.stm-sendat'); if (d) d.hidden = !g.remail.trim(); }
@@ -593,6 +732,7 @@
 			var wrap = ev.target.closest('.stm-field');
 			if (wrap && wrap.classList.contains('has-error')) {
 				wrap.classList.remove('has-error');
+				ev.target.removeAttribute('aria-invalid');
 				var hint = wrap.querySelector('.stm-error');
 				if (hint) hint.remove();
 			}
@@ -601,24 +741,25 @@
 			var input = h(type === 'textarea' ? 'textarea' : 'input', {
 				id: self.uid + '-' + key,
 				class: 'stm-input', type: type === 'textarea' ? null : type, placeholder: placeholder || '', rows: type === 'textarea' ? 3 : null,
-				inputmode: type === 'tel' ? 'tel' : null,
+				inputmode: type === 'tel' ? 'tel' : null, 'aria-required': required ? 'true' : null,
+				'aria-invalid': e[key] ? 'true' : null, 'aria-describedby': e[key] ? self.uid + '-' + key + '-err' : null,
 				autocomplete: { first: 'given-name', last: 'family-name', email: 'email', phone: 'tel' }[key] || 'off',
 				oninput: function (ev) { s[key] = ev.target.value; delete e[key]; clear(ev); }
 			});
 			input.value = s[key];
 			return h('div', { class: 'stm-field' + (wide ? ' is-wide' : '') + (e[key] ? ' has-error' : '') }, [
-				h('label', { class: 'stm-label', for: input.id }, [required ? h('span', { class: 'req', text: '*' }) : null, label]),
+				h('label', { class: 'stm-label', for: input.id }, [required ? h('span', { class: 'req', 'aria-hidden': 'true', text: '*' }) : null, label]),
 				input,
-				e[key] ? h('div', { class: 'stm-error', text: e[key] }) : null
+				e[key] ? h('div', { class: 'stm-error', id: input.id + '-err', text: e[key] }) : null
 			]);
 		}
 		this.hp = h('input', { name: 'website', tabindex: '-1', autocomplete: 'off' });
 		var consent = h('div', { class: 'stm-field is-wide' + (e.consent ? ' has-error' : '') }, [
 			h('label', { class: 'stm-check' }, [
-				h('input', { type: 'checkbox', checked: s.consent, onchange: function (ev) { s.consent = ev.target.checked; delete e.consent; clear(ev); } }),
+				h('input', { type: 'checkbox', id: this.uid + '-consent', 'aria-invalid': e.consent ? 'true' : null, 'aria-describedby': e.consent ? this.uid + '-consent-err' : null, checked: s.consent, onchange: function (ev) { s.consent = ev.target.checked; delete e.consent; clear(ev); } }),
 				h('span', { html: this.theme.gdpr_text || 'Sunt de acord ca datele mele să fie folosite pentru gestionarea rezervării.' })
 			]),
-			e.consent ? h('div', { class: 'stm-error', text: e.consent }) : null
+			e.consent ? h('div', { class: 'stm-error', id: this.uid + '-consent-err', text: e.consent }) : null
 		]);
 		return h('form', { class: 'stm-grid', novalidate: true, onsubmit: function (ev) { ev.preventDefault(); self.next(); } }, [
 			field('first', 'Prenume', 'text', false, true, 'Prenumele tău'),
@@ -660,32 +801,33 @@
 		].filter(function (r) { return r[1]; });
 	};
 
-	App.prototype.applyCoupon = function () {
+	App.prototype.applyCoupon = function (sending) {
 		var self = this, s = this.sel, code = (s.coupon || '').trim();
 		if (!code) { this.coupon = null; this.couponMsg = ''; this.render(); return; }
 		this.couponBusy = true;
+		this.couponNote = '';
 		this.render();
-		api(this.root, '/coupon', '', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ code: code, theme: this.theme.id, package: s.pkg, email: s.email.trim() }) })
-			.then(function (res) { self.couponBusy = false; self.coupon = res; self.sel.coupon = res.code; self.couponMsg = ''; self.render(); })
-			.catch(function (err) { self.couponBusy = false; self.coupon = null; self.couponMsg = err.message; self.render(); });
+		post(this.root, '/coupon', { code: code, theme: this.theme.id, package: s.pkg, email: s.email.trim() })
+			.then(function (res) { self.couponBusy = false; self.coupon = res; self.sel.coupon = res.code; self.couponMsg = ''; self.couponNote = sending ? ' Verifică totalul, apoi apasă din nou „Trimite rezervarea”.' : ''; self.render(); self.say('Cod aplicat. Total ' + priceLabel(String(res.total)) + '.' + self.couponNote); })
+			.catch(function (err) { self.couponBusy = false; self.coupon = null; self.couponMsg = err.message + (sending ? ' Rezervarea nu a fost trimisă: corectează codul sau șterge-l ca să rezervi fără el.' : ''); self.render(); self.say(self.couponMsg); if (sending) { var el = document.getElementById(self.uid + '-coupon'); if (el) { el.focus({ preventScroll: true }); el.scrollIntoView({ behavior: smooth(), block: 'center' }); } } });
 	};
 
 	App.prototype.renderConfirm = function () {
 		var self = this, s = this.sel, p = this.pkg(), c = this.coupon;
 		var hasPrice = !!(p && priceLabel(p.price));
-		var input = h('input', { class: 'stm-input', type: 'text', placeholder: 'Codul tău', autocomplete: 'off', disabled: !!c,
+		var input = h('input', { id: this.uid + '-coupon', class: 'stm-input', type: 'text', placeholder: 'Codul tău', autocapitalize: 'characters', spellcheck: 'false', autocomplete: 'off', disabled: !!c,
 			oninput: function (ev) { s.coupon = ev.target.value.toUpperCase(); },
 			onkeydown: function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); self.applyCoupon(); } } });
 		input.value = s.coupon || '';
 		var couponBox = hasPrice && !this.isGift() ? h('div', { class: 'stm-coupon' }, [
-			h('label', { class: 'stm-label', text: 'Ai un cod de reducere sau un card cadou?' }),
+			h('label', { class: 'stm-label', for: this.uid + '-coupon', text: 'Ai un cod de reducere sau un card cadou?' }),
 			h('div', { class: 'stm-coupon-row' }, [
 				input,
-				c ? h('button', { type: 'button', class: 'stm-btn stm-btn-ghost', text: 'Renunță', onclick: function () { self.coupon = null; s.coupon = ''; self.couponMsg = ''; self.render(); } })
-				  : h('button', { type: 'button', class: 'stm-btn stm-btn-ghost', text: this.couponBusy ? '…' : 'Aplică', disabled: !!this.couponBusy, onclick: function () { self.applyCoupon(); } })
+				c ? h('button', { type: 'button', class: 'stm-btn stm-btn-ghost', 'data-k': 'drop', text: 'Renunță', onclick: function () { self.coupon = null; s.coupon = ''; self.couponMsg = ''; self.render(); } })
+				  : h('button', { type: 'button', class: 'stm-btn stm-btn-ghost', 'data-k': 'apply', text: this.couponBusy ? '…' : 'Aplică', disabled: !!this.couponBusy, onclick: function () { self.applyCoupon(); } })
 			]),
 			this.couponMsg ? h('div', { class: 'stm-error', text: this.couponMsg }) : null,
-			c ? h('div', { class: 'stm-coupon-ok', text: 'Cod ' + c.code + ' aplicat (' + c.label + ').' }) : null
+			c ? h('div', { class: 'stm-coupon-ok', text: 'Cod ' + c.code + ' aplicat (' + c.label + ').' + (this.couponNote || '') }) : null
 		]) : null;
 		var total = null;
 		if (hasPrice) {
@@ -718,6 +860,7 @@
 		].filter(function (x) { return x[1]; });
 		var actions = [
 			h('a', { class: 'stm-btn', href: gcalLink(t, s.date, s.time), target: '_blank', rel: 'noopener', text: 'Adaugă în Google Calendar' }),
+			/^https?:\/\//.test(r.ics || '') ? h('a', { class: 'stm-btn stm-btn-ghost', href: r.ics, text: 'Calendar iPhone / Outlook' }) : null,
 			t.map_url ? h('a', { class: 'stm-btn stm-btn-ghost', href: t.map_url, target: '_blank', rel: 'noopener', text: 'Vezi locația pe hartă' }) : null
 		];
 		return h('div', { class: 'stm-success' }, [
@@ -750,6 +893,64 @@
 		]);
 	};
 
+	/* ---------- Lista de așteptare (eveniment complet) ---------- */
+
+	App.prototype.renderWait = function () {
+		var self = this, w = this.wait, e = this.errors, id = this.uid + '-w';
+		if (this.waitDone) return h('div', { class: 'stm-wait-ok', role: 'status', text: this.waitDone });
+		function field(key, label, type, auto, required) {
+			var input = h('input', {
+				id: id + key, class: 'stm-input', type: type, autocomplete: auto, 'aria-required': required ? 'true' : null,
+				'aria-invalid': e['w' + key] ? 'true' : null, 'aria-describedby': e['w' + key] ? id + key + '-err' : null,
+				oninput: function (ev) { w[key] = ev.target.value; }
+			});
+			input.value = w[key];
+			return h('div', { class: 'stm-field' + (e['w' + key] ? ' has-error' : '') }, [
+				h('label', { class: 'stm-label', for: id + key }, [required ? h('span', { class: 'req', 'aria-hidden': 'true', text: '*' }) : null, label]), input,
+				e['w' + key] ? h('div', { class: 'stm-error', id: id + key + '-err', text: e['w' + key] }) : null
+			]);
+		}
+		this.whp = h('input', { name: 'website', tabindex: '-1', autocomplete: 'off' });
+		return h('form', { class: 'stm-wait', novalidate: true, onsubmit: function (ev) { ev.preventDefault(); self.submitWait(); } }, [
+			h('p', { class: 'stm-wait-title', text: 'Lasă-ne emailul și te anunțăm imediat ce se eliberează un loc.' }),
+			this.alert ? h('div', { class: 'stm-alert', role: 'alert', text: this.alert }) : null,
+			h('div', { class: 'stm-grid' }, [
+				field('name', 'Nume', 'text', 'name', true),
+				field('email', 'Email', 'email', 'email', true),
+				h('label', { class: 'stm-hp', 'aria-hidden': 'true' }, ['Website', this.whp]),
+				h('div', { class: 'stm-field is-wide' + (e.wconsent ? ' has-error' : '') }, [
+					h('label', { class: 'stm-check' }, [
+						h('input', { type: 'checkbox', id: id + 'consent', checked: w.consent, 'aria-invalid': e.wconsent ? 'true' : null, onchange: function (ev) { w.consent = ev.target.checked; } }),
+						h('span', { html: this.theme.gdpr_text || 'Sunt de acord ca datele mele să fie folosite pentru gestionarea rezervării.' })
+					]),
+					e.wconsent ? h('div', { class: 'stm-error', text: e.wconsent }) : null
+				])
+			]),
+			h('button', { type: 'submit', class: 'stm-btn', 'data-k': 'wait', disabled: this.busy, text: this.busy ? 'Se trimite…' : 'Anunță-mă' })
+		]);
+	};
+
+	App.prototype.submitWait = function () {
+		var self = this, w = this.wait, e = {};
+		if (this.busy) return;
+		if (w.name.trim().length < 2) e.wname = 'Scrie numele.';
+		if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(w.email.trim())) e.wemail = 'Adresa de email nu pare corectă.';
+		if (!w.consent) e.wconsent = 'Bifează acordul pentru prelucrarea datelor.';
+		this.errors = e;
+		this.alert = '';
+		if (Object.keys(e).length) { this.render(); this.focusError(); return; }
+		this.busy = true;
+		this.render();
+		post(this.root, '/waitlist', { theme: this.theme.id, name: w.name.trim(), email: w.email.trim(), consent: '1', source: this.cfg.source || '', website: this.whp ? this.whp.value : '' })
+			.then(function (res) { self.busy = false; self.waitDone = res.message; self.render(); self.focusHead(); })
+			.catch(function (err) {
+				self.busy = false;
+				self.alert = err.message;
+				if (err.code === 'stm_wait_free') self.reload();
+				self.render();
+			});
+	};
+
 	/* ---------- Montare ---------- */
 
 	function mount(root) {
@@ -763,15 +964,29 @@
 				var themes = data.themes || [];
 				// Setările de card cadou vin la zi de la server (pe un site secundar, de pe site-ul principal).
 				if (data.gift) { cfg.gift = !!data.gift.on; cfg.giftInstant = !!data.gift.instant; }
+				// Ce știe site-ul principal (poate avea o versiune mai veche a pluginului decât acesta).
+				cfg.safeRetry = !!(data.features && data.features.retry);
+				cfg.wait = !!(data.features && data.features.wait);
 				if (!themes.length) {
 					root.appendChild(h('p', { class: 'stm-note', text: 'Momentan nu sunt mini-ședințe programate. Revino curând!' }));
 					return;
 				}
-				themes.forEach(function (t) { root.appendChild(new App(root, cfg, t).el); });
+				themes.forEach(function (t) {
+					var app = new App(root, cfg, t);
+					root.appendChild(app.el);
+					root.appendChild(app.live);
+				});
 			})
 			.catch(function (e) {
 				root.innerHTML = '';
-				root.appendChild(h('p', { class: 'stm-note', text: e.message }));
+				root.appendChild(h('div', { class: 'stm-note', role: 'alert' }, [
+					h('p', { text: e.message }),
+					h('button', { type: 'button', class: 'stm-btn', text: 'Încearcă din nou', onclick: function () {
+						root.innerHTML = '';
+						root.appendChild(h('p', { class: 'stm-loading', role: 'status' }, [h('span', { class: 'stm-spinner' }), 'Se încarcă programul…']));
+						mount(root);
+					} })
+				]));
 			});
 	}
 

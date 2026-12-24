@@ -59,7 +59,10 @@
 	function key(y, m, d) { return y + '-' + pad(m + 1) + '-' + pad(d); }
 	function isOff(k) {
 		return off.some(function (o) {
-			if (o.yearly) { var md = k.slice(5); return md >= o.from.slice(5) && md <= o.to.slice(5); }
+			if (o.yearly) {
+				var md = k.slice(5), a = o.from.slice(5), z = o.to.slice(5);
+				return a <= z ? md >= a && md <= z : md >= a || md <= z; // și peste Anul Nou
+			}
 			return k >= o.from && k <= o.to;
 		});
 	}
@@ -151,6 +154,10 @@
 
 	function writeInputs() {
 		inputs.innerHTML = '';
+		// Semn pentru server că lista de zile de mai jos e completă (și când e goală).
+		var ready = document.createElement('input');
+		ready.type = 'hidden'; ready.name = 'stm[days_ready]'; ready.value = '1';
+		inputs.appendChild(ready);
 		var keys = Object.keys(days).sort();
 		keys.forEach(function (k, i) {
 			['date', 'from', 'to'].forEach(function (f) {
