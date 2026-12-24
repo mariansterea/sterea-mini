@@ -40,7 +40,7 @@
 }
 .stm-card--closed { display: block; min-height: 0; }
 .stm-closed { padding: 28px; text-align: center; color: var(--stm-muted); }
-.stm-closed strong { display: block; color: var(--stm-ink); margin-bottom: 6px; }
+.stm-closed h3 { font-size: 18px; font-weight: 700; display: block; color: var(--stm-ink); margin-bottom: 6px; }
 
 /* ---- Bara laterală cu pași ---- */
 .stm-side { background: var(--stm-dark); color: #fff; padding: 20px 14px; display: flex; flex-direction: column; }
@@ -91,6 +91,7 @@
 /* ---- Pasul 1: pachete ---- */
 .stm-intro { display: grid; grid-template-columns: 96px 1fr; gap: 14px; align-items: center; margin-bottom: 14px; padding: 12px; background: var(--stm-soft); border-radius: 8px; }
 .stm-intro img { width: 96px; height: 72px; object-fit: cover; border-radius: 6px; display: block; }
+.stm-app .stm-intro--text { grid-template-columns: 1fr; }
 .stm-intro-title { font-weight: 700; margin: 0 0 2px; }
 .stm-intro-meta { font-size: 13px; color: var(--stm-muted); margin: 0; }
 .stm-intro-meta a { color: var(--stm-accent); }
@@ -143,7 +144,7 @@
 .stm-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 18px; }
 .stm-field.is-wide { grid-column: 1 / -1; }
 .stm-input { width: 100%; padding: 10px 12px; border: 1.5px solid var(--stm-line); border-radius: 6px; background: #fff; margin: 0; }
-.stm-input:focus { outline: none; border-color: var(--stm-accent); box-shadow: 0 0 0 3px rgba(0,0,0,.06); }
+.stm-input:focus { outline: 2px solid transparent; border-color: var(--stm-accent); box-shadow: 0 0 0 3px rgba(0,0,0,.06); }
 .stm-field.has-error .stm-input { border-color: var(--stm-err); }
 .stm-check { display: flex; gap: 10px; align-items: flex-start; font-size: 14px; font-weight: 400; }
 .stm-check input { margin: 4px 0 0; accent-color: var(--stm-accent); }
@@ -196,6 +197,11 @@
 	.stm-summary-row { grid-template-columns: 100px 1fr; }
 	.stm-foot-note { display: none; }
 	.stm-day::after { right: 4px; top: 4px; }
+	/* Sub 16px, iPhone-ul mărește pagina la fiecare câmp atins. */
+	.stm-app .stm-input { font-size: 16px; }
+	.stm-cal-nav button, .stm-back { width: 42px; height: 42px; }
+	.stm-stepper button { width: 46px; height: 44px; }
+	.stm-slot { min-height: 44px; }
 }
 
 
@@ -232,4 +238,21 @@
 @media (max-width: 640px) {
 	.stm-mode { grid-template-columns: 1fr; }
 	.stm-app .stm-mode-model { margin: -4px auto 22px; max-width: 420px; }
+}
+
+/* ---- Lista de așteptare ---- */
+.stm-wait { max-width: 520px; margin: 18px auto 0; text-align: left; color: var(--stm-ink); }
+.stm-app .stm-wait-title { margin-bottom: 14px; text-align: center; }
+.stm-wait .stm-btn { display: block; margin: 16px auto 0; }
+.stm-wait-ok { max-width: 520px; margin: 14px auto 0; padding: 14px 16px; border-radius: 8px; background: var(--stm-soft); color: var(--stm-ink); }
+
+/* ---- Accesibilitate: focus vizibil la tastatură, text doar pentru cititoare de ecran, fără animații la cerere ---- */
+.stm-app .stm-sr { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.stm-app button:focus-visible, .stm-app a:focus-visible, .stm-app input[type=checkbox]:focus-visible { outline: 3px solid #1a56c4; outline-offset: 2px; }
+.stm-side button:focus-visible, .stm-side a:focus-visible { outline-color: #fff !important; outline-offset: -3px !important; }
+.stm-app h3:focus { outline: none; }
+.stm-note .stm-btn { margin-top: 12px; }
+@media (prefers-reduced-motion: reduce) {
+	.stm-app *, .stm-app *::before, .stm-app *::after { transition: none !important; }
+	.stm-spinner { animation-duration: 3s; }
 }

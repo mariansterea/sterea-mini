@@ -101,6 +101,10 @@
 .stm-kpi b { display: block; font-size: 26px; line-height: 1.1; margin-bottom: 4px; color: #1d2327; }
 .stm-kpi span { font-size: 12px; color: #50575e; text-transform: uppercase; letter-spacing: .04em; }
 .stm-kpi small { display: block; color: #787c82; margin-top: 4px; }
+.stm-kpi-rows { margin-top: 8px; border-top: 1px solid #f0f0f1; }
+.stm-kpi-rows div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 5px 0; border-bottom: 1px solid #f0f0f1; font-size: 13px; }
+.stm-kpi-rows em { font-style: normal; color: #50575e; }
+.stm-kpi-rows strong { color: #1d2327; white-space: nowrap; }
 .stm-kpi--ok b { color: #1a7a3e; }
 .stm-kpi--warn b { color: #8a5a00; }
 .stm-dash-two { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 22px; align-items: start; }
@@ -119,6 +123,8 @@
 
 /* ---- Rezervări noi, Schimbă data ---- */
 .stm-badge--new { background: #e5ecfd; color: #2145c9; }
+.stm-badge--protocol { background: #efe7fb; color: #5b2a9d; }
+.stm-proto-link { font-size: 11px; color: #787c82; margin-left: 4px; }
 .stm-new { margin-bottom: 18px; border-left: 4px solid #3858e9; }
 .stm-new ul { margin: 0; }
 .stm-new li { margin: 0 0 4px; }
@@ -140,8 +146,12 @@
 .stm-dash-table td.stm-made { white-space: nowrap; }
 
 /* ---- Rezervări anulate ---- */
-.stm-gone { margin-bottom: 18px; border-left: 4px solid #b32d2e; }
-.stm-gone h2 .stm-badge { vertical-align: middle; margin-left: 6px; }
+.stm-dash-col { display: flex; flex-direction: column; gap: 22px; min-width: 0; }
+.stm-gone summary { cursor: pointer; font-size: 13px; font-weight: 600; color: #50575e; }
+.stm-gone[open] summary { margin-bottom: 8px; }
+.stm-gone summary .stm-badge { vertical-align: middle; margin-left: 6px; }
+.stm-gone .stm-dash-table { margin-top: 8px; }
+.stm-trash-link { display: inline-block; margin-top: 6px; font-size: 12px; color: #b32d2e; }
 .stm-dash-table tr.stm-row-cancelled td, .wp-list-table tr.stm-row-cancelled td, .wp-list-table tr.stm-row-cancelled th { background: #fcf0f0; }
 .wp-list-table tr.stm-row-cancelled th.check-column { box-shadow: inset 4px 0 0 #b32d2e; }
 .wp-list-table tr.stm-row-cancelled .row-title { color: #8a1f1f; text-decoration: line-through; }
