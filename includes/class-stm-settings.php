@@ -78,6 +78,8 @@ class STM_Settings {
 			'success_text'  => sanitize_text_field( isset( $in['success_text'] ) ? $in['success_text'] : '' ),
 			'info_text'     => sanitize_textarea_field( isset( $in['info_text'] ) ? $in['info_text'] : '' ),
 			'reminders'     => empty( $in['reminders'] ) ? 0 : 1,
+			'client_move'   => empty( $in['client_move'] ) ? 0 : 1,
+			'wait_enabled'  => empty( $in['wait_enabled'] ) ? 0 : 1,
 			'accent'        => sanitize_hex_color( isset( $in['accent'] ) ? $in['accent'] : '' ),
 			'days_off'      => array(),
 			'gcal_enabled'  => empty( $in['gcal_enabled'] ) ? 0 : 1,
@@ -94,6 +96,7 @@ class STM_Settings {
 			'mail_from_name' => sanitize_text_field( isset( $in['mail_from_name'] ) ? $in['mail_from_name'] : '' ),
 			'mail_from'     => sanitize_email( isset( $in['mail_from'] ) ? $in['mail_from'] : '' ),
 			'mail_sender_all' => empty( $in['mail_sender_all'] ) ? 0 : 1,
+			'delete_on_uninstall' => empty( $in['delete_on_uninstall'] ) ? 0 : 1,
 			'wa_text'       => sanitize_textarea_field( isset( $in['wa_text'] ) ? $in['wa_text'] : '' ),
 		);
 		// Cheia JSON a contului de serviciu: se păstrează cea veche dacă nu s-a lipit alta.
@@ -101,12 +104,15 @@ class STM_Settings {
 		$old     = STM_Helpers::settings();
 		if ( '' === $json_in ) {
 			$out['gcal_json'] = (string) $old['gcal_json'];
+		} elseif ( STM_Helpers::is_encrypted( $json_in ) ) {
+			// Salvare din cod (ex. migrarea la criptare): valoarea e deja criptată.
+			$out['gcal_json'] = $json_in;
 		} elseif ( '-' === $json_in ) {
 			$out['gcal_json'] = '';
 		} else {
 			$decoded = json_decode( $json_in, true );
 			if ( is_array( $decoded ) && ! empty( $decoded['client_email'] ) && ! empty( $decoded['private_key'] ) ) {
-				$out['gcal_json'] = wp_json_encode( $decoded );
+				$out['gcal_json'] = STM_Helpers::encrypt( wp_json_encode( $decoded ) );
 				delete_transient( STM_GCal::TOKEN );
 			} else {
 				$out['gcal_json'] = (string) $old['gcal_json'];
@@ -169,7 +175,7 @@ class STM_Settings {
 		?>
 		<div class="wrap">
 			<h1>Setări mini-ședințe</h1>
-			<?php settings_errors( STM_Helpers::OPTION ); ?>
+			<?php settings_errors(); // Și „Setările au fost salvate”, nu doar avertismentele pluginului. ?>
 			<form method="post" action="options.php">
 				<?php settings_fields( 'stm_settings_group' ); ?>
 
@@ -209,11 +215,22 @@ class STM_Settings {
 						<td>
 							<label><input type="hidden" name="<?php echo esc_attr( self::name( 'auto_confirm' ) ); ?>" value="0"><input type="checkbox" name="<?php echo esc_attr( self::name( 'auto_confirm' ) ); ?>" value="1" <?php checked( $s['auto_confirm'] ); ?>> Confirmă automat rezervările</label>
 							<p class="description">Dacă debifezi, rezervările intră „În așteptare” (ora rămâne blocată), iar clientul primește confirmarea când apeși „Confirmă” în lista de rezervări.</p>
+							<p class="description">Protecții la rezervări false: câmp-capcană pentru roboți, limită de cereri pe oră, cel mult <?php echo (int) STM_Bookings::max_active_per_client(); ?> rezervări viitoare active pentru același email sau telefon și IP-uri blocate (mai jos). Nu opresc complet pe cineva hotărât; dacă vezi rezervări suspecte, debifează confirmarea automată și blochează IP-ul.</p>
 						</td>
 					</tr>
 					<tr>
 						<th>Reamintiri</th>
 						<td><label><input type="hidden" name="<?php echo esc_attr( self::name( 'reminders' ) ); ?>" value="0"><input type="checkbox" name="<?php echo esc_attr( self::name( 'reminders' ) ); ?>" value="1" <?php checked( $s['reminders'] ); ?>> Trimite clientului un email de reamintire cu o zi înainte</label></td>
+					</tr>
+					<tr>
+						<th>Schimbarea orei de către client</th>
+						<td><label><input type="hidden" name="<?php echo esc_attr( self::name( 'client_move' ) ); ?>" value="0"><input type="checkbox" name="<?php echo esc_attr( self::name( 'client_move' ) ); ?>" value="1" <?php checked( $s['client_move'] ); ?>> Clientul își poate muta singur rezervarea pe altă oră liberă a evenimentului</label>
+						<p class="description">Din linkul de anulare primit pe email. De cel mult 2 ori și doar până la termenul de închidere a rezervărilor evenimentului. Primești email la fiecare mutare, iar calendarul se actualizează.</p></td>
+					</tr>
+					<tr>
+						<th>Listă de așteptare</th>
+						<td><label><input type="hidden" name="<?php echo esc_attr( self::name( 'wait_enabled' ) ); ?>" value="0"><input type="checkbox" name="<?php echo esc_attr( self::name( 'wait_enabled' ) ); ?>" value="1" <?php checked( $s['wait_enabled'] ); ?>> Când un eveniment e complet, vizitatorii își pot lăsa emailul</label>
+						<p class="description">Când se eliberează o oră, toți cei de pe listă primesc automat un email și locul îl ia cine rezervă primul. Butonul din email duce la <?php $book = STM_Helpers::book_url(); echo $book ? '<a href="' . esc_url( $book ) . '" target="_blank">' . esc_html( $book ) . '</a>' : '<strong>nicio pagină: nu am găsit formularul pe site</strong>'; ?> (o poți schimba mai jos, la „Pagina de rezervare”). Înscrierile se văd în Mini-ședințe → Listă de așteptare și se șterg singure la 30 de zile după eveniment.</p></td>
 					</tr>
 					<tr>
 						<th><label for="stm-phone">Telefon de contact</label></th>
@@ -231,6 +248,34 @@ class STM_Settings {
 						<p class="description">Butonul „Trimite confirmarea pe WhatsApp” (în emailul de rezervare nouă, pe Telegram și la fiecare rezervare din admin) deschide WhatsApp la client cu acest text gata scris; tu apeși Trimite. Se completează singure: {prenume}, {nume}, {eveniment}, {data}, {ora}, {durata}, {persoane}, {pachet}, {total}, {locatie}, {harta} (linkul Google Maps), {semnatura} (numele expeditorului). Un rând gol între paragrafe rămâne și pe WhatsApp. Gol = textul implicit.</p></td>
 					</tr>
 				</table>
+
+				<h2>Dezinstalare</h2>
+				<table class="form-table">
+					<tr>
+						<th>Datele pluginului</th>
+						<td><label><input type="hidden" name="<?php echo esc_attr( self::name( 'delete_on_uninstall' ) ); ?>" value="0"><input type="checkbox" name="<?php echo esc_attr( self::name( 'delete_on_uninstall' ) ); ?>" value="1" <?php checked( ! empty( $s['delete_on_uninstall'] ) ); ?>> La ștergerea pluginului, șterge și toate datele</label>
+						<p class="description">Nebifat (recomandat): la ștergerea pluginului rămân în baza de date rezervările, evenimentele, cardurile cadou, cupoanele și setările, iar la reinstalare totul revine. Bifează doar dacă vrei să renunți definitiv la plugin; ștergerea nu se mai poate anula.</p></td>
+					</tr>
+				</table>
+
+				<?php $stm_blocked = STM_Helpers::blocked_ips(); ?>
+				<h2>IP-uri blocate</h2>
+				<p class="description" style="max-width:900px">De la aceste adrese nu se mai pot face rezervări online (vizitatorul vede un mesaj cu telefonul de contact). Un IP se blochează din pagina unei rezervări, de la rândul „Adresă IP”. Pe internet mobil, același IP poate ajunge la alt om, așa că deblochează-l după ce trece problema.</p>
+				<?php if ( $stm_blocked ) : ?>
+					<table class="widefat striped" style="max-width:500px;margin-bottom:24px">
+						<tbody>
+						<?php foreach ( $stm_blocked as $stm_ip ) : ?>
+							<tr>
+								<td><code><?php echo esc_html( $stm_ip ); ?></code></td>
+								<td><a href="<?php echo esc_url( admin_url( 'edit.php?post_type=' . STM_Helpers::CPT_BOOKING . '&stm_ip=' . rawurlencode( $stm_ip ) . '&stm_when=all' ) ); ?>">Rezervările lui</a></td>
+								<td><a class="button button-small" href="<?php echo esc_url( STM_Helpers::block_ip_url( $stm_ip, false ) ); ?>">Deblochează</a></td>
+							</tr>
+						<?php endforeach; ?>
+						</tbody>
+					</table>
+				<?php else : ?>
+					<p>Niciun IP blocat.</p>
+				<?php endif; ?>
 
 				<h2>Emailuri</h2>
 				<p class="description" style="max-width:900px">Toate emailurile pluginului (rezervări, reamintiri, carduri cadou) pleacă de pe serverul site-ului. Adresa expeditorului trebuie să fie o căsuță de email care există pe domeniu (creată în cPanel → Email Accounts), de exemplu marianst@mariansterea.ro. Fără ea, serverul trimite în numele utilizatorului de sistem (ex. user@server-0387.whmpanels.com), iar releul de email al hostingului respinge mesajele cu „550 Invalid sender”. Pluginul folosește adresa de mai jos atât ca expeditor vizibil, cât și ca expeditor tehnic (Return-Path).</p>
@@ -319,6 +364,7 @@ class STM_Settings {
 						<td>
 							<label><input type="radio" name="<?php echo esc_attr( self::name( 'gift_send' ) ); ?>" value="paid" <?php checked( $s['gift_send'], 'paid' ); ?>> după ce confirm plata (butonul „Marchează plătit și trimite”)</label><br>
 							<label><input type="radio" name="<?php echo esc_attr( self::name( 'gift_send' ) ); ?>" value="instant" <?php checked( $s['gift_send'], 'instant' ); ?>> imediat după comandă, împreună cu detaliile de plată (plata o verifici apoi și apeși „Am primit plata”)</label>
+							<p class="description" style="color:#b32d2e">Atenție la „imediat”: cardul e valabil și poate fi folosit la rezervare înainte să primești banii. Recomandat: „după ce confirm plata”.</p>
 						</td>
 					</tr>
 					<tr>
@@ -366,8 +412,11 @@ class STM_Settings {
 					<tr>
 						<th><label for="stm-gcal-json">Cheia contului de serviciu (JSON)</label></th>
 						<td>
+							<?php if ( ! $acc && '' !== (string) $s['gcal_json'] ) : ?>
+								<p style="color:#b32d2e"><strong>Cheia salvată nu mai poate fi citită</strong> (probabil s-au schimbat cheile secrete din wp-config.php, de exemplu de un plugin de securitate). Sincronizarea cu Google Calendar e oprită până lipești din nou fișierul JSON mai jos.</p>
+							<?php endif; ?>
 							<?php if ( $acc ) : ?>
-								<p>Cheie salvată pentru <code><?php echo esc_html( $acc['client_email'] ); ?></code>. Partajează calendarul cu această adresă („Efectuează modificări la evenimente”). Lipește altă cheie ca să o înlocuiești, sau scrie <code>-</code> ca să o ștergi.</p>
+								<p>Cheie salvată (criptat) pentru <code><?php echo esc_html( $acc['client_email'] ); ?></code>. Partajează calendarul cu această adresă („Efectuează modificări la evenimente”). Lipește altă cheie ca să o înlocuiești, sau scrie <code>-</code> ca să o ștergi.</p>
 							<?php endif; ?>
 							<textarea id="stm-gcal-json" rows="4" class="large-text code" name="<?php echo esc_attr( self::name( 'gcal_json' ) ); ?>" placeholder='{"type": "service_account", "client_email": "...", "private_key": "..."}'></textarea>
 							<p class="description">Conținutul fișierului .json descărcat din Google Cloud (Service account → Keys). Se păstrează doar pe acest server.</p>
@@ -380,6 +429,10 @@ class STM_Settings {
 								<p><span class="stm-badge stm-badge--<?php echo $st['ok'] ? 'confirmed' : 'cancelled'; ?>"><?php echo $st['ok'] ? 'OK' : 'Eroare'; ?></span> <?php echo esc_html( $st['message'] ); ?> <span class="stm-muted">(<?php echo esc_html( $st['time'] ); ?>)</span></p>
 							<?php else : ?>
 								<p class="stm-muted">Nicio acțiune încă.</p>
+							<?php endif; ?>
+							<?php $stm_waiting = STM_GCal::waiting(); ?>
+							<?php if ( $stm_waiting ) : ?>
+								<p><?php echo esc_html( 1 === $stm_waiting ? 'O modificare încă nu a ajuns în calendar; se reîncearcă automat din oră în oră.' : $stm_waiting . ' modificări încă nu au ajuns în calendar; se reîncearcă automat din oră în oră.' ); ?></p>
 							<?php endif; ?>
 							<a class="button" href="<?php echo esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=stm_gcal_test' ), 'stm_gcal_test' ) ); ?>">Testează conexiunea</a>
 							<a class="button" href="<?php echo esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=stm_gcal_sync_all' ), 'stm_gcal_sync_all' ) ); ?>" onclick="return confirm('Pun în calendar toate rezervările viitoare neanulate?')">Pune în calendar rezervările viitoare</a>

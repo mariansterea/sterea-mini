@@ -47,6 +47,7 @@ class STM_Themes {
 				'supports'        => array( 'title', 'editor', 'thumbnail', 'page-attributes' ),
 				'capability_type' => 'post',
 				'map_meta_cap'    => true,
+				'capabilities'    => STM_Helpers::caps(),
 				'rewrite'         => false,
 				'query_var'       => false,
 				'show_in_rest'    => false,
@@ -255,6 +256,18 @@ class STM_Themes {
 					'from' => $from,
 					'to'   => $to,
 				);
+			}
+		}
+		// Zilele sunt puse în formular de calendarul din pagină (JavaScript). Dacă acesta nu a rulat
+		// (eroare de la alt plugin, pagină neîncărcată complet), programul salvat rămâne neatins.
+		if ( empty( $in['days_ready'] ) ) {
+			$sent         = wp_list_pluck( $data['days'], 'date' );
+			$data['days'] = STM_Helpers::theme_meta( $post_id )['days'];
+			$kept         = wp_list_pluck( (array) $data['days'], 'date' );
+			sort( $sent );
+			sort( $kept );
+			if ( $sent && $sent !== $kept ) {
+				set_transient( 'stm_notice_' . get_current_user_id(), 'Zilele evenimentului nu au fost schimbate: calendarul din pagină nu s-a încărcat complet (sau pagina era deschisă dinainte de actualizarea pluginului). Verifică zilele și salvează din nou.', 60 );
 			}
 		}
 		usort(

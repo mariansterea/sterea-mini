@@ -11,6 +11,9 @@ class STM_Rest {
 
 	const NS = 'stm/v1';
 
+	/** Câte coduri (cupon sau card cadou) poate încerca un vizitator într-o oră, prin „Aplică” sau prin rezervare. */
+	const CODE_TRIES = 8;
+
 	public static function init() {
 		add_action( 'rest_api_init', array( __CLASS__, 'routes' ) );
 	}
@@ -117,6 +120,9 @@ class STM_Rest {
 					'instant' => ! empty( $data['gift']['instant'] ),
 				);
 			}
+			if ( isset( $data['features'] ) ) {
+				$data['features'] = array_map( 'boolval', (array) $data['features'] );
+			}
 			set_transient( $key, $data, 30 );
 			return self::no_cache( $data );
 		}
@@ -131,8 +137,13 @@ class STM_Rest {
 		}
 		return self::no_cache(
 			array(
-				'themes' => $themes,
-				'gift'   => self::gift_config(),
+				'themes'   => $themes,
+				'gift'     => self::gift_config(),
+				// Ce știe să facă acest site, pentru formularele de pe site-uri cu altă versiune de plugin.
+				'features' => array(
+					'retry' => true, // aceeași cerere trimisă de două ori nu face două rezervări
+					'wait'  => STM_Waitlist::enabled(),
+				),
 			)
 		);
 	}
@@ -142,10 +153,11 @@ class STM_Rest {
 	 * secundar au IP-ul vizitatorului în X-STM-Client-IP; antetul poate fi falsificat, așa că mai
 	 * există și o limită mare pe IP-ul care face cererea (serverul site-ului secundar).
 	 *
-	 * @param string $bucket Tipul cererii (book = rezervări și cupoane, gift = carduri cadou).
+	 * @param string $bucket Tipul cererii (book = rezervări, coupon = cupoane, gift = carduri cadou).
 	 * @param int    $max    Cereri pe oră pentru un vizitator.
+	 * @param bool   $count  false = doar verifică limita, fără să numere cererea.
 	 */
-	public static function rate_limited( $bucket = 'book', $max = 8 ) {
+	public static function rate_limited( $bucket = 'book', $max = 8, $count = true ) {
 		$ip  = STM_Helpers::client_ip();
 		$fwd = isset( $_SERVER['HTTP_X_STM_CLIENT_IP'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_STM_CLIENT_IP'] ) ) : '';
 		$fwd = filter_var( $fwd, FILTER_VALIDATE_IP ) ? $fwd : '';
@@ -153,8 +165,15 @@ class STM_Rest {
 		$all = 'stm_rl_' . $bucket . '_ip_' . md5( $ip );
 		$n   = (int) get_transient( $one );
 		$t   = (int) get_transient( $all );
-		if ( $n >= $max || $t >= $max * 25 ) {
+		// Antetul X-STM-Client-IP poate fi inventat la fiecare cerere (o „găleată” nouă de fiecare dată),
+		// așa că plafonul pe adresa reală a cererii e cel care contează: 10 vizitatori × limita.
+		// Filtrul stm_rate_ip_factor mărește plafonul dacă site-ul secundar (proxy) are mulți vizitatori.
+		$factor = max( 1, (int) apply_filters( 'stm_rate_ip_factor', 10 ) );
+		if ( $n >= $max || $t >= $max * $factor ) {
 			return true;
+		}
+		if ( ! $count ) {
+			return false; // Doar verificare: cererea se numără abia dacă reușește.
 		}
 		set_transient( $one, $n + 1, HOUR_IN_SECONDS );
 		set_transient( $all, $t + 1, HOUR_IN_SECONDS );
@@ -173,7 +192,8 @@ class STM_Rest {
 		foreach ( array( 'code', 'theme', 'package', 'email' ) as $f ) {
 			$clean[ $f ] = isset( $in[ $f ] ) && is_scalar( $in[ $f ] ) ? sanitize_text_field( (string) $in[ $f ] ) : '';
 		}
-		if ( self::rate_limited( 'book', 8 ) ) {
+		// Limită separată de cea a rezervărilor: cine greșește codul de câteva ori poate rezerva în continuare.
+		if ( self::rate_limited( 'coupon', self::CODE_TRIES ) ) {
 			return new WP_Error( 'stm_limit', 'Prea multe încercări. Încearcă din nou mai târziu.', array( 'status' => 429 ) );
 		}
 		if ( STM_Helpers::is_remote() ) {
@@ -196,7 +216,7 @@ class STM_Rest {
 		}
 		$package = null;
 		foreach ( $theme['packages'] as $p ) {
-			if ( $p['id'] === (int) $clean['package'] ) {
+			if ( is_numeric( $clean['package'] ) && $p['id'] === (int) $clean['package'] ) {
 				$package = $p;
 			}
 		}
@@ -230,11 +250,25 @@ class STM_Rest {
 		if ( ! empty( $in['website'] ) ) {
 			return new WP_Error( 'stm_spam', 'Cererea nu a putut fi trimisă.', array( 'status' => 400 ) );
 		}
-		if ( self::rate_limited( 'book', 8 ) ) {
+		// Cel mult 8 rezervări reușite pe oră; greșelile din formular (telefon, oră ocupată) au o limită mai largă.
+		if ( self::rate_limited( 'book', 8, false ) || self::rate_limited( 'try', 30 ) ) {
 			return new WP_Error( 'stm_limit', 'Prea multe încercări. Încearcă din nou mai târziu sau sună-ne.', array( 'status' => 429 ) );
 		}
+		// IP-uri blocate din admin (rezervări false). Lista e pe site-ul principal; se verifică atât
+		// vizitatorul anunțat de site-ul secundar, cât și adresa reală a cererii.
+		$who = STM_Helpers::visitor_ip();
+		if ( ! STM_Helpers::is_remote() && ( STM_Helpers::ip_blocked( $who['ip'] ) || STM_Helpers::ip_blocked( STM_Helpers::client_ip() ) ) ) {
+			$phone = trim( (string) STM_Helpers::get( 'contact_phone' ) );
+			return new WP_Error( 'stm_blocked', 'Rezervarea online nu este disponibilă acum de pe această conexiune. ' . ( $phone ? 'Sună-ne la ' . $phone . ' și te programăm noi.' : 'Scrie-ne sau sună-ne și te programăm noi.' ), array( 'status' => 403 ) );
+		}
 
-		$fields = array( 'theme', 'date', 'time', 'package', 'name', 'phone', 'email', 'people', 'notes', 'consent', 'coupon' );
+		// Cardurile cadou sunt bani: codurile greșite trimise direct la rezervare intră la aceeași limită cu „Aplică”.
+		$has_code = isset( $in['coupon'] ) && is_scalar( $in['coupon'] ) && '' !== trim( (string) $in['coupon'] );
+		if ( $has_code && self::rate_limited( 'coupon', self::CODE_TRIES, false ) ) {
+			return new WP_Error( 'stm_limit', 'Prea multe coduri încercate. Rezervă fără cod sau încearcă din nou mai târziu.', array( 'status' => 429 ) );
+		}
+
+		$fields = array( 'theme', 'date', 'time', 'package', 'package_name', 'package_price', 'name', 'phone', 'email', 'people', 'notes', 'consent', 'coupon', 'req' );
 		$clean  = array();
 		foreach ( $fields as $f ) {
 			$clean[ $f ] = isset( $in[ $f ] ) && is_scalar( $in[ $f ] ) ? (string) $in[ $f ] : '';
@@ -255,14 +289,27 @@ class STM_Rest {
 			);
 			delete_transient( 'stm_remote_0' );
 			delete_transient( 'stm_remote_' . absint( $clean['theme'] ) );
-			return is_wp_error( $result ) ? $result : rest_ensure_response( $result );
+			if ( is_wp_error( $result ) ) {
+				if ( 'stm_coupon' === $result->get_error_code() ) {
+					self::rate_limited( 'coupon', self::CODE_TRIES );
+				}
+				return $result;
+			}
+			self::rate_limited( 'book', 8 );
+			return rest_ensure_response( $result );
 		}
 
 		$clean['source'] = isset( $in['source'] ) && is_scalar( $in['source'] ) ? sanitize_text_field( (string) $in['source'] ) : wp_parse_url( home_url(), PHP_URL_HOST );
+		$clean['ip']     = $who['ip'];
+		$clean['ip_via'] = $who['via'];
 		$id              = STM_Bookings::create( $clean );
 		if ( is_wp_error( $id ) ) {
+			if ( 'stm_coupon' === $id->get_error_code() ) {
+				self::rate_limited( 'coupon', self::CODE_TRIES );
+			}
 			return $id;
 		}
+		self::rate_limited( 'book', 8 );
 		$b     = STM_Bookings::get( $id );
 		$theme = STM_Helpers::theme_meta( $b['theme'] );
 
@@ -271,6 +318,7 @@ class STM_Rest {
 				'ok'      => true,
 				'status'  => $b['status'],
 				'message' => STM_Helpers::get( 'success_text' ),
+				'ics'     => STM_Emails::ics_url( $b ),
 				'summary' => array(
 					'theme'    => get_the_title( $b['theme'] ),
 					'date'     => STM_Helpers::date_label( substr( $b['start'], 0, 10 ) ),

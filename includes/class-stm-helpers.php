@@ -12,6 +12,7 @@ class STM_Helpers {
 	const OPTION        = 'stm_settings';
 	const CPT_THEME     = 'stm_theme';
 	const CPT_BOOKING   = 'stm_booking';
+	const BLOCKED       = 'stm_blocked_ips';
 	const STATUS_LABELS = array(
 		'pending'   => 'În așteptare',
 		'confirmed' => 'Confirmată',
@@ -30,6 +31,8 @@ class STM_Helpers {
 			'success_text'  => 'Mulțumim! Rezervarea a fost înregistrată. Vei primi un email cu toate detaliile.',
 			'info_text'     => "Te rugăm să ajungi cu 10 minute înainte.\nÎți recomandăm haine în culori neutre, potrivite cu decorul.",
 			'reminders'     => 1,
+			'client_move'   => 0,
+			'wait_enabled'  => 0,
 			'accent'        => '#be9656',
 			'days_off'      => array(),
 			'gcal_enabled'  => 0,
@@ -46,6 +49,7 @@ class STM_Helpers {
 			'mail_from_name' => 'Marian Sterea',
 			'mail_from'     => '',
 			'mail_sender_all' => 0,
+			'delete_on_uninstall' => 0,
 			'wa_text'       => "Bună ziua, {prenume}!\n\nVă confirmăm rezervarea la {eveniment}: {data}, ora {ora}, {persoane}.\n\nNe vedem la {locatie}.\n{harta}\n\nDacă intervine ceva, scrieți-ne aici.\n\nMulțumim,\n{semnatura}",
 		);
 	}
@@ -134,7 +138,10 @@ class STM_Helpers {
 			}
 			if ( ! empty( $d['yearly'] ) ) {
 				$md = substr( $ymd, 5 );
-				if ( $md >= substr( $from, 5 ) && $md <= substr( $to, 5 ) ) {
+				$a  = substr( $from, 5 );
+				$z  = substr( $to, 5 );
+				// Interval peste Anul Nou (ex. 24 decembrie – 2 ianuarie): sfârșitul e „înaintea” începutului.
+				if ( $a <= $z ? ( $md >= $a && $md <= $z ) : ( $md >= $a || $md <= $z ) ) {
 					return true;
 				}
 			} elseif ( $ymd >= $from && $ymd <= $to ) {
@@ -175,10 +182,31 @@ class STM_Helpers {
 	 * Suma de plată a unei rezervări: totalul cu reducere, dacă există, altfel prețul.
 	 */
 	public static function amount( $b ) {
+		if ( self::is_protocol( $b ) ) {
+			return 0.0;
+		}
 		if ( isset( $b['total'] ) && '' !== (string) $b['total'] ) {
 			return (float) $b['total'];
 		}
 		return self::to_number( isset( $b['price'] ) ? $b['price'] : '' );
+	}
+
+	/**
+	 * Ședință „protocol” (prieteni, parteneri): ora rămâne ocupată în calendar,
+	 * dar ședința nu intră în sumele de încasat.
+	 */
+	public static function is_protocol( $b ) {
+		return ! empty( $b['protocol'] );
+	}
+
+	/**
+	 * Prețul afișat lângă pachet (cu „ – ” în față); gol la ședințele protocol sau fără preț.
+	 */
+	public static function price_suffix( $b ) {
+		if ( self::is_protocol( $b ) ) {
+			return ' – protocol';
+		}
+		return ! empty( $b['price'] ) ? ' – ' . self::price_label( $b['price'] ) : '';
 	}
 
 	public static function money( $n ) {
@@ -235,9 +263,96 @@ class STM_Helpers {
 	}
 
 	/**
-	 * Public data for one theme, including slot availability.
+	 * Minute absolute pentru 'Y-m-d H:i' (doar pentru comparații între ore).
 	 */
-	public static function theme_public( $id ) {
+	public static function abs_min( $key ) {
+		$ts = strtotime( substr( (string) $key, 0, 16 ) . ' UTC' );
+		return false === $ts ? null : intdiv( $ts, 60 );
+	}
+
+	/**
+	 * Orele ocupate de rezervările ALTOR evenimente (de azi încolo), ca intervale
+	 * [ 'Y-m-d' => [ [start, sfârșit], ... ] ] în minute absolute. Fotograful e unul singur:
+	 * două evenimente deschise în aceeași zi nu pot primi clienți la ore care se suprapun.
+	 */
+	public static function busy_elsewhere( $theme_id ) {
+		return self::busy( 0, (int) $theme_id );
+	}
+
+	/**
+	 * Toate orele ocupate (de azi încolo), ca intervale. Include și rezervările aceluiași eveniment:
+	 * o ședință mutată la 10:55 ocupă și orele din program cu care se suprapune (10:40 și 11:20).
+	 *
+	 * @param int $skip_booking Rezervarea de lăsat deoparte (cea care se mută).
+	 * @param int $skip_theme   Evenimentul de lăsat deoparte.
+	 */
+	public static function busy( $skip_booking = 0, $skip_theme = 0 ) {
+		global $wpdb;
+		$durations = array();
+		$table     = STM_Bookings::locks_table();
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT theme_id, slot_start, booking_id FROM {$table} WHERE slot_start >= %s", self::now()->format( 'Y-m-d 00:00:00' ) ) );
+		$out  = array();
+		foreach ( (array) $rows as $row ) {
+			$tid = (int) $row->theme_id;
+			if ( ( $skip_theme && $tid === $skip_theme ) || ( $skip_booking && (int) $row->booking_id === (int) $skip_booking ) ) {
+				continue;
+			}
+			if ( ! isset( $durations[ $tid ] ) ) {
+				$durations[ $tid ] = max( 5, (int) self::theme_meta( $tid )['duration'] );
+			}
+			$s = self::abs_min( $row->slot_start );
+			if ( null !== $s ) {
+				$out[ substr( $row->slot_start, 0, 10 ) ][] = array( $s, $s + $durations[ $tid ] );
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Ora $key ('Y-m-d H:i'), cu durata $dur minute, se suprapune cu un interval din $busy?
+	 */
+	public static function clashes( $busy, $key, $dur ) {
+		$day = substr( (string) $key, 0, 10 );
+		if ( empty( $busy[ $day ] ) ) {
+			return false;
+		}
+		$s = self::abs_min( $key );
+		$e = $s + max( 5, (int) $dur );
+		foreach ( $busy[ $day ] as $iv ) {
+			if ( $s < $iv[1] && $iv[0] < $e ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Ora unei rezervări se suprapune cu altă rezervare (de la orice eveniment)?
+	 */
+	public static function clashes_other( $booking_id, $theme_id, $key ) {
+		return self::clashes( self::busy( $booking_id ), $key, self::theme_meta( $theme_id )['duration'] );
+	}
+
+	/**
+	 * Drepturile tipurilor de conținut ale pluginului: doar Editor și Administrator
+	 * (nu Contributor / Author), pentru datele clienților, dar și pentru cupoane și evenimente.
+	 */
+	public static function caps() {
+		$out = array();
+		foreach ( array( 'edit_posts', 'create_posts', 'publish_posts', 'edit_published_posts', 'delete_posts', 'delete_published_posts' ) as $cap ) {
+			$out[ $cap ] = 'edit_others_posts';
+		}
+		return $out;
+	}
+
+	/**
+	 * Public data for one theme, including slot availability.
+	 *
+	 * @param int $id           Evenimentul.
+	 * @param int $skip_booking Rezervarea care se mută: ora ei nu contează ca ocupată.
+	 */
+	public static function theme_public( $id, $skip_booking = 0 ) {
 		$post = get_post( $id );
 		if ( ! $post || self::CPT_THEME !== $post->post_type || 'publish' !== $post->post_status ) {
 			return null;
@@ -246,6 +361,15 @@ class STM_Helpers {
 		$now    = self::now();
 		$cutoff = $now->modify( '+' . max( 0, (int) $meta['deadline'] ) . ' hours' )->format( 'Y-m-d H:i' );
 		$taken  = self::taken( $id );
+		$busy   = self::busy( $skip_booking );
+		if ( $skip_booking ) {
+			$taken = array_filter(
+				$taken,
+				function ( $owner ) use ( $skip_booking ) {
+					return $owner !== (int) $skip_booking;
+				}
+			);
+		}
 
 		$days = array();
 		foreach ( (array) $meta['days'] as $day ) {
@@ -256,7 +380,7 @@ class STM_Helpers {
 			$slots   = array();
 			foreach ( self::day_slots( $meta, $day ) as $time ) {
 				$key = $day['date'] . ' ' . $time;
-				if ( isset( $taken[ $key ] ) ) {
+				if ( isset( $taken[ $key ] ) || self::clashes( $busy, $key, $meta['duration'] ) ) {
 					$state = 'taken';
 				} elseif ( $key <= $cutoff || empty( $meta['open'] ) || in_array( $key, $blocked, true ) ) {
 					$state = 'closed';
@@ -296,6 +420,16 @@ class STM_Helpers {
 			);
 		}
 
+		// Complet = nicio oră liberă, dar cel puțin una rezervată care s-ar mai putea elibera la timp.
+		$free = 0;
+		$late = 0;
+		foreach ( $days as $day ) {
+			foreach ( $day['slots'] as $slot ) {
+				$free += 'free' === $slot['state'] ? 1 : 0;
+				$late += 'taken' === $slot['state'] && $day['date'] . ' ' . $slot['time'] > $cutoff ? 1 : 0;
+			}
+		}
+
 		$image = get_the_post_thumbnail_url( $id, 'large' );
 
 		return array(
@@ -309,8 +443,10 @@ class STM_Helpers {
 			'duration'    => (int) $meta['duration'],
 			'max_people'  => (int) $meta['max_people'],
 			'open'        => (bool) $meta['open'],
+			'full'        => $meta['open'] && ! $free && $late > 0,
 			'packages'    => $packages,
 			'days'        => $days,
+			'tz'          => false !== strpos( wp_timezone_string(), '/' ) ? wp_timezone_string() : '',
 			'gdpr_text'   => wp_kses_post( self::get( 'gdpr_text' ) ),
 			'success'     => self::get( 'success_text' ),
 		);
@@ -319,6 +455,33 @@ class STM_Helpers {
 	/**
 	 * Published themes that still have future dates.
 	 */
+	/**
+	 * Pagina pe care se rezervă: „Pagina de rezervare” din Setări sau, dacă nu e completată, prima pagină
+	 * publicată cu formularul (întâi una făcută pentru acest eveniment). '' = nu există.
+	 */
+	public static function book_url( $theme_id = 0 ) {
+		$url = trim( (string) self::get( 'gift_book_url' ) );
+		if ( $url ) {
+			return $url;
+		}
+		$any = '';
+		foreach ( get_posts( array( 'post_type' => 'any', 'post_status' => 'publish', 'numberposts' => 50, 's' => '[sterea_mini', 'orderby' => 'ID', 'order' => 'ASC' ) ) as $p ) {
+			if ( '' !== $p->post_password || ! preg_match_all( '/\[sterea_mini(\s[^\]]*)?\]/', $p->post_content, $found ) ) {
+				continue;
+			}
+			foreach ( $found[1] as $atts ) {
+				if ( preg_match( '/\bid=["\']?(\d+)/', $atts, $m ) ) {
+					if ( (int) $m[1] === (int) $theme_id ) {
+						return get_permalink( $p );
+					}
+				} elseif ( ! $any && false === strpos( $atts, 'cadou' ) ) {
+					$any = get_permalink( $p );
+				}
+			}
+		}
+		return (string) $any;
+	}
+
 	public static function open_theme_ids() {
 		$ids = get_posts(
 			array(
@@ -625,9 +788,9 @@ class STM_Helpers {
 		$lines[] = '';
 		$lines[] = self::people_label( $b['people'] );
 		if ( $b['package'] ) {
-			$lines[] = 'Pachet: ' . $b['package'] . ( $b['price'] ? ' – ' . self::price_label( $b['price'] ) : '' );
+			$lines[] = 'Pachet: ' . $b['package'] . self::price_suffix( $b );
 		}
-		if ( ! empty( $b['coupon'] ) && '' !== (string) $b['discount'] && (float) $b['discount'] > 0 ) {
+		if ( ! self::is_protocol( $b ) && ! empty( $b['coupon'] ) && '' !== (string) $b['discount'] && (float) $b['discount'] > 0 ) {
 			$lines[] = 'Reducere ' . $b['coupon'] . ': −' . self::money( $b['discount'] ) . ', total ' . self::money( $b['total'] );
 		}
 		if ( $b['notes'] ) {
@@ -777,5 +940,105 @@ class STM_Helpers {
 	public static function client_ip() {
 		$ip = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
 		return filter_var( $ip, FILTER_VALIDATE_IP ) ? $ip : '';
+	}
+
+	/**
+	 * IP-ul vizitatorului care face rezervarea. Când cererea vine printr-un site secundar,
+	 * vizitatorul e în antetul X-STM-Client-IP, iar „via” e serverul acelui site. Antetul poate
+	 * fi falsificat de cine scrie direct aici, de aceea se păstrează și adresa reală a cererii.
+	 *
+	 * @return array { ip, via } („via” e gol dacă cererea a venit direct de la vizitator).
+	 */
+	public static function visitor_ip() {
+		$ip  = self::client_ip();
+		$fwd = isset( $_SERVER['HTTP_X_STM_CLIENT_IP'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_STM_CLIENT_IP'] ) ) : '';
+		$fwd = filter_var( $fwd, FILTER_VALIDATE_IP ) ? $fwd : '';
+		if ( '' !== $fwd && $fwd !== $ip ) {
+			return array(
+				'ip'  => $fwd,
+				'via' => $ip,
+			);
+		}
+		return array(
+			'ip'  => $ip,
+			'via' => '',
+		);
+	}
+
+	/** @return string[] IP-urile de la care nu se mai primesc rezervări. */
+	public static function blocked_ips() {
+		$list = get_option( self::BLOCKED, array() );
+		return is_array( $list ) ? array_values( array_filter( $list, 'is_string' ) ) : array();
+	}
+
+	public static function ip_blocked( $ip ) {
+		return '' !== (string) $ip && in_array( (string) $ip, self::blocked_ips(), true );
+	}
+
+	public static function block_ip( $ip, $on = true ) {
+		$ip = filter_var( (string) $ip, FILTER_VALIDATE_IP ) ? (string) $ip : '';
+		if ( '' === $ip ) {
+			return false;
+		}
+		$list = array_diff( self::blocked_ips(), array( $ip ) );
+		if ( $on ) {
+			$list[] = $ip;
+		}
+		update_option( self::BLOCKED, array_values( $list ), false );
+		return true;
+	}
+
+	public static function block_ip_url( $ip, $on = true ) {
+		return wp_nonce_url( admin_url( 'admin-post.php?action=stm_block_ip&ip=' . rawurlencode( $ip ) . '&on=' . ( $on ? 1 : 0 ) ), 'stm_block_ip_' . $ip );
+	}
+
+	/* ---------- Criptarea secretelor din baza de date (cheia Google Calendar) ---------- */
+
+	const ENC_PREFIX = 'stmenc:';
+
+	/**
+	 * Cheia de criptare vine din cheile secrete din wp-config.php (AUTH_KEY/AUTH_SALT), care nu stau
+	 * în baza de date: o copie scursă a bazei de date nu mai conține cheia Google în clar.
+	 */
+	private static function enc_key() {
+		return sodium_crypto_generichash( 'stm-secret|' . wp_salt( 'auth' ), '', SODIUM_CRYPTO_SECRETBOX_KEYBYTES );
+	}
+
+	public static function is_encrypted( $stored ) {
+		return 0 === strpos( (string) $stored, self::ENC_PREFIX );
+	}
+
+	public static function encrypt( $plain ) {
+		$plain = (string) $plain;
+		if ( '' === $plain || self::is_encrypted( $plain ) || ! function_exists( 'sodium_crypto_secretbox' ) ) {
+			return $plain;
+		}
+		try {
+			$nonce = random_bytes( SODIUM_CRYPTO_SECRETBOX_NONCEBYTES );
+			return self::ENC_PREFIX . base64_encode( $nonce . sodium_crypto_secretbox( $plain, $nonce, self::enc_key() ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions
+		} catch ( Throwable $e ) {
+			return $plain;
+		}
+	}
+
+	/**
+	 * Textul în clar, sau '' dacă nu se mai poate decripta (s-au schimbat cheile din wp-config.php).
+	 * Valorile vechi, salvate necriptat, se întorc neschimbate.
+	 */
+	public static function decrypt( $stored ) {
+		$stored = (string) $stored;
+		if ( ! self::is_encrypted( $stored ) ) {
+			return $stored;
+		}
+		$raw = base64_decode( substr( $stored, strlen( self::ENC_PREFIX ) ), true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions
+		if ( false === $raw || strlen( $raw ) <= SODIUM_CRYPTO_SECRETBOX_NONCEBYTES || ! function_exists( 'sodium_crypto_secretbox_open' ) ) {
+			return '';
+		}
+		try {
+			$plain = sodium_crypto_secretbox_open( substr( $raw, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES ), substr( $raw, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES ), self::enc_key() );
+		} catch ( Throwable $e ) {
+			$plain = false;
+		}
+		return false === $plain ? '' : $plain;
 	}
 }

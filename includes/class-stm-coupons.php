@@ -40,6 +40,7 @@ class STM_Coupons {
 				'supports'        => array( 'title' ),
 				'capability_type' => 'post',
 				'map_meta_cap'    => true,
+				'capabilities'    => STM_Helpers::caps(),
 				'rewrite'         => false,
 				'query_var'       => false,
 			)

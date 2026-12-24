@@ -14,12 +14,16 @@ class STM_GCal {
 	const SCOPE  = 'https://www.googleapis.com/auth/calendar.events';
 	const TOKEN  = 'stm_gcal_token';
 	const STATUS = 'stm_gcal_status'; // ultima acțiune / eroare, afișată în Setări
+	const RETRY  = '_stm_gcal_retry'; // de câte ori a eșuat sincronizarea unei rezervări
+	const GONE   = 'stm_gcal_gone';   // evenimente care nu au putut fi șterse încă: [ id => încercări ]
+	const TRIES  = 48;                // o dată pe oră, două zile
 	const COLORS = array(
 		'confirmed' => '10', // verde (Basil)
 		'pending'   => '5',  // galben (Banana)
 	);
 
 	public static function init() {
+		add_action( STM_Emails::CRON, array( __CLASS__, 'retry' ), 20 );
 		add_action( 'stm_booking_created', array( __CLASS__, 'sync' ), 20 );
 		add_action( 'stm_booking_status', array( __CLASS__, 'on_status' ), 20, 3 );
 		add_action( 'stm_booking_moved', array( __CLASS__, 'sync' ), 20 );
@@ -40,7 +44,7 @@ class STM_GCal {
 	 * Cheia contului de serviciu (JSON descărcat din Google Cloud), validată.
 	 */
 	public static function account() {
-		$json = json_decode( (string) STM_Helpers::get( 'gcal_json' ), true );
+		$json = json_decode( STM_Helpers::decrypt( (string) STM_Helpers::get( 'gcal_json' ) ), true );
 		if ( ! is_array( $json ) || empty( $json['client_email'] ) || empty( $json['private_key'] ) ) {
 			return null;
 		}
@@ -102,7 +106,7 @@ class STM_GCal {
 		$res = wp_remote_post(
 			'https://oauth2.googleapis.com/token',
 			array(
-				'timeout' => 15,
+				'timeout' => 8,
 				'body'    => array(
 					'grant_type' => 'urn:ietf:params:oauth:grant-type:jwt-bearer',
 					'assertion'  => $header . '.' . $claims . '.' . self::b64( $sig ),
@@ -124,8 +128,8 @@ class STM_GCal {
 	/**
 	 * Apel către API. $path relativ la calendars/{id}/ sau absolut (începe cu „calendars/”).
 	 */
-	private static function call( $method, $path, $body = null ) {
-		$token = self::token();
+	private static function call( $method, $path, $body = null, $second = false ) {
+		$token = self::token( $second );
 		if ( is_wp_error( $token ) ) {
 			return $token;
 		}
@@ -135,7 +139,7 @@ class STM_GCal {
 			$url,
 			array(
 				'method'  => $method,
-				'timeout' => 15,
+				'timeout' => 8, // Clientul așteaptă răspunsul la rezervare; ce nu merge acum se reia din oră în oră.
 				'headers' => array(
 					'Authorization' => 'Bearer ' . $token,
 					'Content-Type'  => 'application/json',
@@ -148,6 +152,9 @@ class STM_GCal {
 		}
 		$code = (int) wp_remote_retrieve_response_code( $res );
 		$data = json_decode( wp_remote_retrieve_body( $res ), true );
+		if ( 401 === $code && ! $second ) {
+			return self::call( $method, $path, $body, true ); // Token expirat sau revocat: încă o dată, cu unul nou.
+		}
 		if ( $code >= 400 ) {
 			$msg = is_array( $data ) && ! empty( $data['error']['message'] ) ? $data['error']['message'] : 'HTTP ' . $code;
 			if ( 404 === $code ) {
@@ -171,9 +178,9 @@ class STM_GCal {
 			'Telefon: ' . $b['phone'],
 			'Email: ' . $b['email'],
 			'Persoane: ' . (int) $b['people'],
-			'Pachet: ' . $b['package'] . ( $b['price'] ? ' – ' . STM_Helpers::price_label( $b['price'] ) : '' ),
+			'Pachet: ' . $b['package'] . STM_Helpers::price_suffix( $b ),
 		);
-		if ( ! empty( $b['coupon'] ) && '' !== (string) $b['discount'] && (float) $b['discount'] > 0 ) {
+		if ( ! STM_Helpers::is_protocol( $b ) && ! empty( $b['coupon'] ) && '' !== (string) $b['discount'] && (float) $b['discount'] > 0 ) {
 			$lines[] = 'Reducere ' . $b['coupon'] . ': −' . STM_Helpers::money( $b['discount'] ) . ' → total ' . STM_Helpers::money( $b['total'] );
 		}
 		if ( $b['notes'] ) {
@@ -185,6 +192,7 @@ class STM_GCal {
 		$lines[] = 'Rezervarea în WordPress: ' . admin_url( 'post.php?post=' . $b['id'] . '&action=edit' );
 
 		return array(
+			'status'             => 'confirmed', // readuce și un eveniment șters de mână din calendar
 			'summary'            => STM_Helpers::cal_title( $b ) . ( 'pending' === $b['status'] ? ' (în așteptare)' : '' ),
 			'description'        => implode( "\n", $lines ),
 			'location'           => trim( $theme['location'] . ( $theme['address'] ? ', ' . $theme['address'] : '' ), ', ' ),
@@ -213,15 +221,28 @@ class STM_GCal {
 		$event_id = (string) get_post_meta( $booking_id, '_stm_gcal_id', true );
 		$body     = self::event_body( $b );
 		$res      = $event_id ? self::call( 'PUT', 'events/' . rawurlencode( $event_id ), $body ) : null;
-		if ( null === $res || ( is_wp_error( $res ) && 'stm_gcal_404' === $res->get_error_code() ) ) {
-			$res = self::call( 'POST', 'events', $body );
+		if ( null === $res || ( is_wp_error( $res ) && in_array( $res->get_error_code(), array( 'stm_gcal_404', 'stm_gcal_410' ), true ) ) ) {
+			// ID ales de noi: dacă Google a salvat evenimentul, dar răspunsul s-a pierdut, reîncercarea
+			// primește 409 și actualizează același eveniment, în loc să pună ședința de două ori.
+			$own = self::event_id( $booking_id );
+			$res = self::call( 'POST', 'events', array( 'id' => $own ) + $body );
+			if ( is_wp_error( $res ) && 'stm_gcal_409' === $res->get_error_code() ) {
+				$res = self::call( 'PUT', 'events/' . $own, $body );
+				if ( is_wp_error( $res ) && ! self::is_down( $res ) ) {
+					$res = self::call( 'POST', 'events', $body ); // ID-ul nu mai poate fi folosit: îl alege Google.
+				}
+			}
 		}
 		if ( is_wp_error( $res ) ) {
-			self::note( false, 'Rezervarea #' . $booking_id . ': ' . $res->get_error_message() );
+			self::$down = self::is_down( $res );
+			update_post_meta( $booking_id, self::RETRY, (int) get_post_meta( $booking_id, self::RETRY, true ) + 1 );
+			self::note( false, 'Rezervarea #' . $booking_id . ': ' . $res->get_error_message() . ' Se reîncearcă automat din oră în oră.' );
 			return false;
 		}
+		delete_post_meta( $booking_id, self::RETRY );
 		if ( ! empty( $res['id'] ) ) {
 			update_post_meta( $booking_id, '_stm_gcal_id', $res['id'] );
+			self::forget_gone( $res['id'] );
 		}
 		self::note( true, 'Rezervarea #' . $booking_id . ' (' . $b['name'] . ') a fost pusă în calendar.' );
 		return true;
@@ -229,17 +250,106 @@ class STM_GCal {
 
 	public static function remove( $booking_id ) {
 		$event_id = (string) get_post_meta( $booking_id, '_stm_gcal_id', true );
+		if ( ! $event_id && self::enabled() && get_post_meta( $booking_id, self::RETRY, true ) ) {
+			$event_id = self::event_id( $booking_id ); // Poate a ajuns la Google, dar răspunsul s-a pierdut.
+		}
+		delete_post_meta( $booking_id, self::RETRY );
 		if ( ! $event_id || ! self::enabled() ) {
 			return false;
 		}
 		$res = self::call( 'DELETE', 'events/' . rawurlencode( $event_id ) );
 		if ( is_wp_error( $res ) && ! in_array( $res->get_error_code(), array( 'stm_gcal_404', 'stm_gcal_410' ), true ) ) {
-			self::note( false, 'Rezervarea #' . $booking_id . ' nu a putut fi ștearsă din calendar: ' . $res->get_error_message() );
+			// Rezervarea poate fi ștearsă definitiv: ce e de șters din calendar se ține separat.
+			$gone              = self::gone();
+			$gone[ $event_id ] = 1;
+			update_option( self::GONE, $gone, false );
+			delete_post_meta( $booking_id, '_stm_gcal_id' );
+			self::note( false, 'Rezervarea #' . $booking_id . ' nu a putut fi ștearsă din calendar: ' . $res->get_error_message() . ' Se reîncearcă automat din oră în oră.' );
 			return false;
 		}
 		delete_post_meta( $booking_id, '_stm_gcal_id' );
 		self::note( true, 'Rezervarea #' . $booking_id . ' a fost scoasă din calendar.' );
 		return true;
+	}
+
+	/* ---------- Reîncercări ---------- */
+
+	/**
+	 * ID-ul evenimentului pentru o rezervare. Google acceptă doar literele a–v și cifre.
+	 */
+	private static function event_id( $booking_id ) {
+		return 'stm' . substr( md5( home_url() ), 0, 12 ) . 'r' . (int) $booking_id;
+	}
+
+	/** @var bool Ultima sincronizare a eșuat din cauza serviciului (nu a rezervării). */
+	private static $down = false;
+
+	/** Google nu răspunde sau nu ne primește deloc (rețea, limită, cheie, drepturi): nu are rost să continuăm acum. */
+	private static function is_down( $error ) {
+		return ! preg_match( '/^stm_gcal_4(?!01|03|29)\d\d$/', (string) $error->get_error_code() );
+	}
+
+	private static function gone() {
+		$gone = get_option( self::GONE, array() );
+		return is_array( $gone ) ? $gone : array();
+	}
+
+	private static function forget_gone( $event_id ) {
+		$gone = self::gone();
+		if ( isset( $gone[ $event_id ] ) ) {
+			unset( $gone[ $event_id ] );
+			update_option( self::GONE, $gone, false );
+		}
+	}
+
+	/**
+	 * Din oră în oră: rezervările care nu au ajuns în calendar și ștergerile care nu au reușit.
+	 */
+	public static function retry() {
+		if ( ! self::enabled() ) {
+			return;
+		}
+		foreach ( array_slice( self::gone(), 0, 10, true ) as $event_id => $tries ) {
+			$res = self::call( 'DELETE', 'events/' . rawurlencode( $event_id ) );
+			if ( is_wp_error( $res ) && ! in_array( $res->get_error_code(), array( 'stm_gcal_404', 'stm_gcal_410' ), true ) && $tries < self::TRIES ) {
+				$gone              = self::gone();
+				$gone[ $event_id ] = $tries + 1;
+				update_option( self::GONE, $gone, false );
+				if ( self::is_down( $res ) ) {
+					return; // Google tot nu răspunde: restul la următoarea rulare.
+				}
+				continue;
+			}
+			self::forget_gone( $event_id );
+		}
+		$ids = get_posts(
+			array(
+				'post_type'   => STM_Helpers::CPT_BOOKING,
+				'post_status' => 'publish',
+				'numberposts' => 20,
+				'fields'      => 'ids',
+				'meta_query'  => array( // phpcs:ignore WordPress.DB.SlowDBQuery
+					array(
+						'key'     => self::RETRY,
+						'value'   => self::TRIES,
+						'compare' => '<',
+						'type'    => 'NUMERIC',
+					),
+				),
+			)
+		);
+		foreach ( $ids as $id ) {
+			if ( ! self::sync( $id ) && self::$down ) {
+				return;
+			}
+		}
+	}
+
+	/** Câte rezervări așteaptă să ajungă în calendar. */
+	public static function waiting() {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(DISTINCT p.ID) FROM {$wpdb->postmeta} m INNER JOIN {$wpdb->posts} p ON p.ID = m.post_id WHERE m.meta_key = %s AND p.post_status = 'publish'", self::RETRY ) ) + count( self::gone() );
 	}
 
 	/* ---------- Hook-uri ---------- */

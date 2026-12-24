@@ -11,7 +11,7 @@ class STM_Bookings {
 
 	const DB_VERSION = '1';
 
-	const FIELDS = array( 'theme', 'start', 'status', 'package', 'price', 'name', 'phone', 'email', 'people', 'notes', 'token', 'source', 'reminded', 'coupon', 'discount', 'total' );
+	const FIELDS = array( 'theme', 'start', 'status', 'package', 'price', 'name', 'phone', 'email', 'people', 'notes', 'token', 'source', 'reminded', 'coupon', 'discount', 'total', 'protocol', 'ip', 'ip_via' );
 
 	public static function locks_table() {
 		global $wpdb;
@@ -39,6 +39,8 @@ class STM_Bookings {
 		add_filter( 'wp_untrash_post_status', array( __CLASS__, 'untrash_status' ), 10, 3 );
 		add_filter( 'views_edit-' . STM_Helpers::CPT_BOOKING, array( __CLASS__, 'views' ) );
 		add_action( 'admin_post_stm_move', array( __CLASS__, 'handle_move' ) );
+		add_action( 'admin_post_stm_protocol', array( __CLASS__, 'handle_protocol' ) );
+		add_action( 'admin_post_stm_block_ip', array( __CLASS__, 'handle_block_ip' ) );
 		add_filter( 'post_class', array( __CLASS__, 'row_class' ), 10, 3 );
 	}
 
@@ -73,6 +75,7 @@ class STM_Bookings {
 				'supports'        => array( 'custom-fields' ),
 				'capability_type' => 'post',
 				'map_meta_cap'    => true,
+				'capabilities'    => STM_Helpers::caps(),
 				'rewrite'         => false,
 				'query_var'       => false,
 			)
@@ -140,6 +143,20 @@ class STM_Bookings {
 		$wpdb->delete( self::locks_table(), array( 'booking_id' => (int) $booking_id ), array( '%d' ) );
 	}
 
+	/** Eliberează orele rezervării, în afară de cea nouă (deja blocată). */
+	private static function unlock_except( $booking_id, $theme_id, $start ) {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$wpdb->query(
+			$wpdb->prepare(
+				'DELETE FROM ' . self::locks_table() . ' WHERE booking_id = %d AND NOT (theme_id = %d AND slot_start = %s)', // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+				(int) $booking_id,
+				(int) $theme_id,
+				$start . ':00'
+			)
+		);
+	}
+
 	private static function lock_owner( $theme_id, $start ) {
 		global $wpdb;
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
@@ -152,11 +169,223 @@ class STM_Bookings {
 	}
 
 	/**
-	 * Public booking. $in: theme, date, time, package, name, phone, email, people, notes, source.
+	 * Public booking. $in: theme, date, time, package, name, phone, email, people, notes, source,
+	 * ip, ip_via (puse de server, nu de formular).
 	 *
 	 * @return int|WP_Error Booking ID.
 	 */
 	public static function create( $in ) {
+		$fresh = true;
+		$id    = self::exclusive(
+			function () use ( $in, &$fresh ) {
+				// Aceeași cerere trimisă din nou (conexiune întreruptă după salvare): se întoarce rezervarea
+				// deja făcută, nu „ora tocmai a fost rezervată”.
+				$again = self::find_by_request( $in );
+				if ( $again ) {
+					$fresh = false;
+					return $again;
+				}
+				return self::create_locked( $in );
+			}
+		);
+		if ( $fresh && ! is_wp_error( $id ) ) {
+			do_action( 'stm_booking_created', $id );
+			delete_post_meta( $id, self::UNSENT );
+		}
+		return $id;
+	}
+
+	/** Rezervare salvată, dar cu emailurile încă netrimise (se șterge după trimitere). */
+	const UNSENT = '_stm_unsent';
+
+	/**
+	 * Cererea s-a întrerupt după salvare, înainte de emailuri (server oprit, limită de timp): le trimitem
+	 * la următoarea rulare orară. O singură dată, ca o eroare repetată să nu trimită la nesfârșit.
+	 */
+	public static function finish_interrupted() {
+		$ids = get_posts(
+			array(
+				'post_type'   => STM_Helpers::CPT_BOOKING,
+				'post_status' => 'publish',
+				'numberposts' => 20,
+				'fields'      => 'ids',
+				'meta_query'  => array( // phpcs:ignore WordPress.DB.SlowDBQuery
+					array(
+						'key'     => self::UNSENT,
+						'value'   => time() - 600,
+						'compare' => '<',
+						'type'    => 'NUMERIC',
+					),
+				),
+			)
+		);
+		foreach ( $ids as $id ) {
+			$b = self::get( $id );
+			if ( delete_post_meta( $id, self::UNSENT ) && 'cancelled' !== $b['status'] && $b['start'] > STM_Helpers::now()->format( 'Y-m-d H:i' ) ) {
+				do_action( 'stm_booking_created', $id );
+			}
+		}
+	}
+
+	/** @var bool Cererea curentă ține deja blocarea de rezervare. */
+	private static $holding = false;
+
+	/** @var callable[] Ce se face după eliberarea blocării: emailuri, Google Calendar (pot dura secunde). */
+	private static $after = array();
+
+	private static function later( $work ) {
+		if ( self::$holding ) {
+			self::$after[] = $work;
+		} else {
+			$work();
+		}
+	}
+
+	/**
+	 * O singură rezervare / mutare odată, pe tot site-ul: verificarea orei, a suprapunerilor, a cardului
+	 * cadou / cuponului și salvarea se fac fără să se intercaleze două cereri.
+	 *
+	 * @return mixed Ce întoarce $work, sau WP_Error dacă site-ul e prea ocupat.
+	 */
+	public static function exclusive( $work ) {
+		if ( self::$holding ) {
+			return $work();
+		}
+		global $wpdb;
+		$mutex = $wpdb->prefix . 'stm_book';
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$got = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 15)', $mutex ) );
+		if ( '0' === (string) $got ) {
+			return new WP_Error( 'stm_busy', 'Sunt multe rezervări în același timp. Încearcă din nou peste câteva secunde.', array( 'status' => 503 ) );
+		}
+		// NULL = baza de date nu suportă blocarea: rezervarea merge mai departe, ca înainte.
+		self::$holding = '1' === (string) $got;
+		try {
+			if ( self::$holding ) {
+				// Ore rămase blocate de o cerere întreruptă la mijloc (fără rezervare). Cât timp ținem
+				// blocarea, nicio altă cerere nu poate avea un astfel de rând în lucru.
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+				$wpdb->delete( self::locks_table(), array( 'booking_id' => 0 ), array( '%d' ) );
+			}
+			$out = $work();
+		} finally {
+			$after       = self::$after;
+			self::$after = array();
+			if ( self::$holding ) {
+				self::$holding = false;
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+				$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $mutex ) );
+			}
+		}
+		foreach ( $after as $todo ) {
+			$todo();
+		}
+		return $out;
+	}
+
+	/**
+	 * Codul unic al cererii, generat de formular (vezi front.js): litere și cifre.
+	 */
+	private static function request_id( $in ) {
+		$req = isset( $in['req'] ) ? (string) $in['req'] : '';
+		return preg_match( '/^[A-Za-z0-9]{16,64}$/', $req ) ? $req : '';
+	}
+
+	/** Amprenta datelor trimise: aceeași cerere repetată are aceleași date. */
+	private static function request_hash( $in ) {
+		$data = array();
+		foreach ( array( 'theme', 'date', 'time', 'package', 'package_name', 'name', 'phone', 'email', 'people', 'notes', 'coupon' ) as $k ) {
+			$data[] = isset( $in[ $k ] ) ? trim( (string) $in[ $k ] ) : '';
+		}
+		return md5( wp_json_encode( $data ) );
+	}
+
+	/**
+	 * @return int|WP_Error Rezervarea făcută deja de aceeași cerere; 0 = cerere nouă; eroare = clientul a
+	 *                      schimbat ceva între timp, iar prima trimitere ajunsese deja la noi.
+	 */
+	private static function find_by_request( $in ) {
+		$req = self::request_id( $in );
+		if ( '' === $req ) {
+			return 0;
+		}
+		$ids = get_posts(
+			array(
+				'post_type'   => STM_Helpers::CPT_BOOKING,
+				'post_status' => 'publish',
+				'numberposts' => 1,
+				'fields'      => 'ids',
+				'meta_key'    => '_stm_req', // phpcs:ignore WordPress.DB.SlowDBQuery
+				'meta_value'  => $req, // phpcs:ignore WordPress.DB.SlowDBQuery
+			)
+		);
+		$b = $ids ? self::get( $ids[0] ) : null;
+		if ( ! $b || 'cancelled' === $b['status'] ) {
+			return 0;
+		}
+		if ( get_post_meta( $b['id'], '_stm_req_hash', true ) === self::request_hash( $in ) ) {
+			return (int) $b['id'];
+		}
+		// Nu confirmăm altceva decât s-a salvat și nici nu facem pe ascuns a doua rezervare.
+		$tel  = trim( (string) STM_Helpers::get( 'contact_phone' ) );
+		$same = strtolower( $b['email'] ) === strtolower( sanitize_email( isset( $in['email'] ) ? $in['email'] : '' ) );
+		return new WP_Error(
+			'stm_exists',
+			'Rezervarea ta a fost deja înregistrată la prima trimitere'
+			. ( $same ? ': ' . STM_Helpers::date_label( substr( $b['start'], 0, 10 ) ) . ', ora ' . substr( $b['start'], 11, 5 ) . ', ' . $b['package'] . ', de plată ' . STM_Helpers::money( STM_Helpers::amount( $b ) ) : ', cu altă adresă de email' )
+			. '. Ce ai schimbat după aceea nu s-a salvat. Pentru modificări, ' . ( $tel ? 'sună-ne la ' . $tel : 'scrie-ne' ) . ( $same ? ' sau răspunde la emailul de confirmare.' : '.' ),
+			array( 'status' => 409 )
+		);
+	}
+
+	/**
+	 * Câte rezervări viitoare active poate avea un client (același email sau telefon) din formularul public.
+	 */
+	public static function max_active_per_client() {
+		return max( 1, (int) apply_filters( 'stm_max_active_per_client', 3 ) );
+	}
+
+	/**
+	 * Rezervări viitoare neanulate cu acest email sau telefon. Telefonul se compară normalizat:
+	 * „0722 123 456”, „+40722123456” și „0040 722 123 456” sunt același client.
+	 */
+	private static function active_for_client( $email, $phone ) {
+		global $wpdb;
+		$email = strtolower( trim( (string) $email ) );
+		$phone = STM_Helpers::wa_number( $phone );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT p.ID, e.meta_value AS email, t.meta_value AS phone FROM {$wpdb->posts} p
+				INNER JOIN {$wpdb->postmeta} s ON s.post_id = p.ID AND s.meta_key = '_stm_start' AND s.meta_value >= %s
+				INNER JOIN {$wpdb->postmeta} st ON st.post_id = p.ID AND st.meta_key = '_stm_status' AND st.meta_value <> 'cancelled'
+				LEFT JOIN {$wpdb->postmeta} e ON e.post_id = p.ID AND e.meta_key = '_stm_email'
+				LEFT JOIN {$wpdb->postmeta} t ON t.post_id = p.ID AND t.meta_key = '_stm_phone'
+				WHERE p.post_type = %s AND p.post_status = 'publish'",
+				STM_Helpers::now()->format( 'Y-m-d H:i' ),
+				STM_Helpers::CPT_BOOKING
+			)
+		);
+		$found = array();
+		foreach ( (array) $rows as $row ) {
+			if ( ( '' !== $email && strtolower( (string) $row->email ) === $email ) || ( '' !== $phone && STM_Helpers::wa_number( $row->phone ) === $phone ) ) {
+				$found[ (int) $row->ID ] = true;
+			}
+		}
+		return count( $found );
+	}
+
+	/**
+	 * Încarcă dintr-o dată datele mai multor rezervări (altfel fiecare face interogările ei).
+	 */
+	public static function prime( $ids ) {
+		if ( $ids && function_exists( '_prime_post_caches' ) ) {
+			_prime_post_caches( array_map( 'intval', (array) $ids ), false, true );
+		}
+		return $ids;
+	}
+
+	private static function create_locked( $in ) {
 		$theme_id = absint( isset( $in['theme'] ) ? $in['theme'] : 0 );
 		$theme    = STM_Helpers::theme_public( $theme_id );
 		if ( ! $theme ) {
@@ -186,7 +415,7 @@ class STM_Bookings {
 		}
 
 		$package = null;
-		$pid     = isset( $in['package'] ) ? (int) $in['package'] : -1;
+		$pid     = isset( $in['package'] ) && is_numeric( $in['package'] ) ? (int) $in['package'] : -1; // „” nu e pachetul 0.
 		foreach ( $theme['packages'] as $p ) {
 			if ( $p['id'] === $pid ) {
 				$package = $p;
@@ -194,6 +423,13 @@ class STM_Bookings {
 		}
 		if ( ! $package ) {
 			return new WP_Error( 'stm_package', 'Alege un pachet.', array( 'status' => 400 ) );
+		}
+		// Pachetele au fost modificate după ce clientul a deschis pagina: nu rezervăm altceva decât a văzut.
+		if ( ! empty( $in['package_name'] ) && sanitize_text_field( $in['package_name'] ) !== $package['name'] ) {
+			return new WP_Error( 'stm_package', 'Pachetele s-au schimbat între timp. Alege din nou pachetul.', array( 'status' => 409 ) );
+		}
+		if ( isset( $in['package_price'] ) && '' !== (string) $in['package_price'] && STM_Helpers::to_number( $in['package_price'] ) !== STM_Helpers::to_number( $package['price'] ) ) {
+			return new WP_Error( 'stm_package', 'Prețul pachetului s-a schimbat între timp. Verifică prețul și alege din nou pachetul.', array( 'status' => 409 ) );
 		}
 
 		$name   = sanitize_text_field( isset( $in['name'] ) ? $in['name'] : '' );
@@ -213,6 +449,10 @@ class STM_Bookings {
 		}
 		if ( empty( $in['consent'] ) ) {
 			return new WP_Error( 'stm_consent', 'Bifează acordul pentru prelucrarea datelor.', array( 'status' => 400 ) );
+		}
+		if ( self::active_for_client( $email, trim( $phone ) ) >= self::max_active_per_client() ) {
+			$tel = trim( (string) STM_Helpers::get( 'contact_phone' ) );
+			return new WP_Error( 'stm_many', 'Ai deja ' . self::max_active_per_client() . ' rezervări active. Pentru încă una, ' . ( $tel ? 'sună-ne la ' . $tel . '.' : 'scrie-ne sau sună-ne.' ), array( 'status' => 400 ) );
 		}
 
 		// Cupon de reducere (opțional): se validează pe server, reducerea se salvează în rezervare.
@@ -252,6 +492,9 @@ class STM_Bookings {
 			'coupon'   => $coupon,
 			'discount' => $discount,
 			'total'    => $total,
+			'protocol' => '',
+			'ip'       => isset( $in['ip'] ) && filter_var( $in['ip'], FILTER_VALIDATE_IP ) ? (string) $in['ip'] : '',
+			'ip_via'   => isset( $in['ip_via'] ) && filter_var( $in['ip_via'], FILTER_VALIDATE_IP ) ? (string) $in['ip_via'] : '',
 		);
 
 		$id = wp_insert_post(
@@ -279,6 +522,11 @@ class STM_Bookings {
 		foreach ( $b as $k => $v ) {
 			update_post_meta( $id, '_stm_' . $k, $v );
 		}
+		if ( self::request_id( $in ) ) {
+			update_post_meta( $id, '_stm_req', self::request_id( $in ) );
+			update_post_meta( $id, '_stm_req_hash', self::request_hash( $in ) );
+		}
+		update_post_meta( $id, self::UNSENT, time() );
 		global $wpdb;
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 		$wpdb->update(
@@ -290,25 +538,51 @@ class STM_Bookings {
 			)
 		);
 
-		do_action( 'stm_booking_created', $id );
 		return $id;
 	}
 
+	/**
+	 * Poate o rezervare anulată sau din coș să-și reia ora? Blochează ora dacă da.
+	 * O singură regulă pentru toate locurile din care se reactivează o rezervare.
+	 *
+	 * @return string '' = da; 'gift' = cardul cadou nu mai are bani; 'slot' = ora e ocupată sau se suprapune.
+	 */
+	private static function take_back( $b ) {
+		if ( ! STM_Giftcards::can_reactivate( $b ) ) {
+			return 'gift';
+		}
+		if ( STM_Helpers::clashes_other( $b['id'], $b['theme'], $b['start'] ) ) {
+			return 'slot';
+		}
+		return self::lock( $b['theme'], $b['start'], $b['id'] ) || self::lock_owner( $b['theme'], $b['start'] ) === (int) $b['id'] ? '' : 'slot';
+	}
+
+	/** @return bool false = nu s-a schimbat nimic (aceeași stare, ora ocupată, card fără bani). */
 	public static function set_status( $id, $status ) {
+		return true === self::exclusive(
+			function () use ( $id, $status ) {
+				return self::set_status_locked( (int) $id, $status );
+			}
+		);
+	}
+
+	private static function set_status_locked( $id, $status ) {
+		wp_cache_delete( $id, 'post_meta' ); // O altă cerere a putut schimba rezervarea cât am așteptat.
 		$b = self::get( $id );
 		if ( ! $b || ! isset( STM_Helpers::STATUS_LABELS[ $status ] ) || $b['status'] === $status ) {
 			return false;
 		}
 		if ( 'cancelled' === $status ) {
 			self::unlock( $id );
-		} elseif ( 'cancelled' === $b['status'] ) {
-			// Re-activating: the slot must still be free.
-			if ( ! self::lock( $b['theme'], $b['start'], $id ) && self::lock_owner( $b['theme'], $b['start'] ) !== $id ) {
-				return false;
-			}
+		} elseif ( 'cancelled' === $b['status'] && '' !== self::take_back( $b ) ) {
+			return false;
 		}
 		update_post_meta( $id, '_stm_status', $status );
-		do_action( 'stm_booking_status', $id, $status, $b['status'] );
+		self::later(
+			function () use ( $id, $status, $b ) {
+				do_action( 'stm_booking_status', $id, $status, $b['status'] );
+			}
+		);
 		return true;
 	}
 
@@ -341,10 +615,16 @@ class STM_Bookings {
 		if ( ! $b || ! $b['start'] || 'publish' !== get_post_status( $post_id ) ) {
 			return;
 		}
-		if ( 'cancelled' !== $b['status'] && ! self::lock( $b['theme'], $b['start'], $post_id ) && self::lock_owner( $b['theme'], $b['start'] ) !== (int) $post_id ) {
+		$why = 'cancelled' === $b['status'] ? '' : self::exclusive(
+			function () use ( $b ) {
+				return self::take_back( $b );
+			}
+		);
+		if ( '' !== $why ) {
 			update_post_meta( $post_id, '_stm_status', 'cancelled' );
-			set_transient( 'stm_notice_' . get_current_user_id(), 'Rezervarea a fost restaurată ca „Anulată”, pentru că ora ei a fost ocupată între timp.', 60 );
+			set_transient( 'stm_notice_' . get_current_user_id(), 'gift' === $why ? 'Rezervarea a fost restaurată ca „Anulată”: cardul cadou ' . $b['coupon'] . ' nu mai are destui bani (a fost folosit între timp).' : 'Rezervarea a fost restaurată ca „Anulată”, pentru că ora ei a fost ocupată între timp sau se suprapune cu altă rezervare.', 60 );
 		}
+		STM_Giftcards::resync_code( $b['coupon'] );
 		// Rezervarea restaurată revine și în Google Calendar (a fost scoasă la mutarea în coș).
 		if ( class_exists( 'STM_GCal' ) ) {
 			STM_GCal::sync( $post_id );
@@ -376,6 +656,7 @@ class STM_Bookings {
 		$meta    = STM_Helpers::theme_meta( $theme_id );
 		$taken   = STM_Helpers::taken( $theme_id );
 		$blocked = is_array( $meta['blocked'] ) ? $meta['blocked'] : array();
+		$busy    = STM_Helpers::busy();
 		$now     = STM_Helpers::now()->format( 'Y-m-d H:i' );
 		$out     = array();
 		foreach ( (array) $meta['days'] as $day ) {
@@ -384,7 +665,7 @@ class STM_Bookings {
 			}
 			foreach ( STM_Helpers::day_slots( $meta, $day ) as $time ) {
 				$key = $day['date'] . ' ' . $time;
-				if ( $key > $now && ! isset( $taken[ $key ] ) && ! in_array( $key, $blocked, true ) ) {
+				if ( $key > $now && ! isset( $taken[ $key ] ) && ! in_array( $key, $blocked, true ) && ! STM_Helpers::clashes( $busy, $key, $meta['duration'] ) ) {
 					$out[ $day['date'] ][] = $time;
 				}
 			}
@@ -403,8 +684,16 @@ class STM_Bookings {
 	 * @return true|WP_Error
 	 */
 	public static function move( $id, $start ) {
-		$id = (int) $id;
-		$b  = self::get( $id );
+		return self::exclusive(
+			function () use ( $id, $start ) {
+				return self::move_locked( (int) $id, $start );
+			}
+		);
+	}
+
+	private static function move_locked( $id, $start ) {
+		wp_cache_delete( $id, 'post_meta' );
+		$b = self::get( $id );
 		if ( ! $b || ! $b['theme'] || 'publish' !== get_post_status( $id ) || 'cancelled' === $b['status'] ) {
 			return new WP_Error( 'stm_move', 'Rezervarea nu poate fi mutată (este anulată, ștearsă sau incompletă).' );
 		}
@@ -435,13 +724,21 @@ class STM_Bookings {
 		$b['start'] = $start;
 		update_post_meta( $id, '_stm_start', $start );
 		update_post_meta( $id, '_stm_reminded', 0 );
+		delete_post_meta( $id, '_stm_remind_tries' );
 		wp_update_post(
 			array(
 				'ID'         => $id,
 				'post_title' => self::title( $b ),
 			)
 		);
-		do_action( 'stm_booking_moved', $id, $old );
+		if ( is_admin() && STM_Helpers::clashes_other( $id, $b['theme'], $start ) ) {
+			set_transient( 'stm_notice_' . get_current_user_id(), 'Atenție: noua oră se suprapune cu altă rezervare.', 60 );
+		}
+		self::later(
+			function () use ( $id, $old ) {
+				do_action( 'stm_booking_moved', $id, $old );
+			}
+		);
 		return true;
 	}
 
@@ -571,6 +868,8 @@ class STM_Bookings {
 			)
 		);
 		wp_nonce_field( 'stm_booking_save', 'stm_booking_nonce' );
+		// Cum era rezervarea la deschiderea paginii: dacă între timp clientul o mută sau o anulează, salvarea nu îi dă schimbarea înapoi.
+		echo '<input type="hidden" name="stmb[seen]" value="' . esc_attr( self::seen( self::get( $post->ID ) ) ) . '">';
 		$date = $b['start'] ? substr( $b['start'], 0, 10 ) : '';
 		$time = $b['start'] ? substr( $b['start'], 11, 5 ) : '';
 		?>
@@ -586,7 +885,10 @@ class STM_Bookings {
 			<tr>
 				<th>Data și ora</th>
 				<td><input type="date" name="stmb[date]" value="<?php echo esc_attr( $date ); ?>" required> <input type="time" name="stmb[time]" value="<?php echo esc_attr( $time ); ?>" required>
-				<p class="description">Ora trebuie să fie una dintre orele de început ale evenimentului (ex. 12:00, 13:00…).</p></td>
+				<p class="description">De obicei una dintre orele de început ale evenimentului (ex. 12:00, 13:00…); poate fi și în afara programului.</p>
+				<?php if ( 'publish' === $post->post_status && $b['start'] && $b['email'] && 'cancelled' !== $b['status'] ) : ?>
+					<p><label><input type="checkbox" name="stmb[notify_move]" value="1" checked> Dacă schimb data sau ora, trimite clientului email cu noua dată</label></p>
+				<?php endif; ?></td>
 			</tr>
 			<tr>
 				<th><label for="stm-b-package">Pachet</label></th>
@@ -598,6 +900,11 @@ class STM_Bookings {
 					reducere <input type="text" class="small-text" name="stmb[discount]" value="<?php echo esc_attr( $b['discount'] ); ?>"> lei
 					<?php if ( '' !== (string) $b['total'] ) : ?><span class="description">Total de plată: <strong><?php echo esc_html( STM_Helpers::money( $b['total'] ) ); ?></strong></span><?php endif; ?>
 					<p class="description">Scrie codul și suma redusă (ex. 60) dacă vrei să aplici manual un cupon; totalul se calculează la salvare.</p></td>
+			</tr>
+			<tr>
+				<th>Protocol</th>
+				<td><label><input type="checkbox" name="stmb[protocol]" value="1" <?php checked( STM_Helpers::is_protocol( $b ) ); ?>> Ședință protocol (prieteni, parteneri)</label>
+					<p class="description">Ora apare ocupată în calendar, dar ședința nu se adună la încasări (Dashboard, Programul zilei, export). Clientul nu vede prețul în emailuri.</p></td>
 			</tr>
 			<tr>
 				<th><label for="stm-b-name">Nume</label></th>
@@ -634,8 +941,40 @@ class STM_Bookings {
 			<?php if ( $b['source'] ) : ?>
 			<tr><th>Rezervat de pe</th><td><?php echo esc_html( $b['source'] ); ?></td></tr>
 			<?php endif; ?>
+			<?php if ( $b['ip'] ) : ?>
+				<?php
+				$blocked = STM_Helpers::ip_blocked( $b['ip'] );
+				$same    = self::count_by_ip( $b['ip'] ) - 1;
+				?>
+			<tr>
+				<th>Adresă IP</th>
+				<td><code><?php echo esc_html( $b['ip'] ); ?></code>
+					<?php if ( $b['ip_via'] ) : ?><span class="description">prin serverul <?php echo esc_html( $b['ip_via'] ); ?></span><?php endif; ?>
+					<?php if ( $blocked ) : ?><strong style="color:#b32d2e">blocat</strong><?php endif; ?>
+					<?php if ( current_user_can( 'manage_options' ) ) : ?>
+						<?php if ( $blocked ) : ?>
+							<a class="button button-small" href="<?php echo esc_url( STM_Helpers::block_ip_url( $b['ip'], false ) ); ?>">Deblochează</a>
+						<?php else : ?>
+							<a class="button button-small" href="<?php echo esc_url( STM_Helpers::block_ip_url( $b['ip'], true ) ); ?>" onclick="return confirm('De la acest IP nu se vor mai putea face rezervări online. Continui?')">Blochează acest IP</a>
+						<?php endif; ?>
+					<?php endif; ?>
+					<p class="description">
+						<?php if ( $same > 0 ) : ?>
+							<a href="<?php echo esc_url( admin_url( 'edit.php?post_type=' . STM_Helpers::CPT_BOOKING . '&stm_ip=' . rawurlencode( $b['ip'] ) . '&stm_when=all' ) ); ?>">Încă <?php echo (int) $same; ?> <?php echo 1 === $same ? 'rezervare' : 'rezervări'; ?> de la același IP</a>.
+						<?php else : ?>
+							Nicio altă rezervare de la acest IP.
+						<?php endif; ?>
+						Pe internet mobil, același IP poate fi folosit de mai mulți oameni și se schimbă des.
+					</p>
+				</td>
+			</tr>
+			<?php endif; ?>
 		</table>
 		<?php
+	}
+
+	private static function seen( $b ) {
+		return $b['theme'] . '|' . $b['start'] . '|' . $b['status'];
 	}
 
 	public static function save_admin( $post_id, $post ) {
@@ -665,12 +1004,28 @@ class STM_Bookings {
 		$disc           = trim( (string) ( isset( $in['discount'] ) ? $in['discount'] : '' ) );
 		$new['discount'] = '' === $disc ? '' : max( 0, STM_Helpers::to_number( $disc ) );
 		$new['total']   = '' === $disc ? '' : max( 0, round( STM_Helpers::to_number( $new['price'] ) - $new['discount'], 2 ) );
+		$new['protocol'] = empty( $in['protocol'] ) ? '' : 1;
 		$status         = isset( $in['status'] ) && isset( STM_Helpers::STATUS_LABELS[ $in['status'] ] ) ? $in['status'] : 'confirmed';
+
+		$stale = ! $is_new && isset( $in['seen'] ) && $in['seen'] !== self::seen( $old );
+		if ( $stale ) {
+			$new['theme'] = $old['theme'];
+			$date         = substr( (string) $old['start'], 0, 10 );
+			$time         = substr( (string) $old['start'], 11, 5 );
+			$status       = $old['status'];
+		}
 
 		if ( $is_new ) {
 			$new['token']    = wp_generate_password( 32, false, false );
 			$new['source']   = 'admin';
 			$new['reminded'] = 0;
+		}
+
+		// Reactivare cu card cadou care între timp nu mai are destui bani: rămâne anulată.
+		$gift_notice = '';
+		if ( 'cancelled' === $old['status'] && 'cancelled' !== $status && ! $is_new && ! STM_Giftcards::can_reactivate( $new ) ) {
+			$status      = 'cancelled';
+			$gift_notice = 'Rezervarea a rămas „Anulată”: cardul cadou ' . $new['coupon'] . ' nu mai are destui bani (a fost folosit între timp).';
 		}
 
 		// A booking that already had a valid slot keeps it on error; a new one is kept as a draft
@@ -690,9 +1045,20 @@ class STM_Bookings {
 
 		// Keep the slot lock in sync with the booking.
 		if ( $valid && 'cancelled' !== $status ) {
-			$owner = self::lock_owner( $new['theme'], $new['start'] );
-			if ( $owner && $owner !== $post_id ) {
-				if ( $had_slot ) {
+			// Noua oră se blochează întâi, abia apoi se eliberează cea veche.
+			// La reactivare, nici peste o ședință care doar se suprapune (alt eveniment, altă oră de început).
+			$free = ! ( $had_slot && 'cancelled' === $old['status'] && STM_Helpers::clashes_other( $post_id, $new['theme'], $new['start'] ) )
+				&& ( self::lock( $new['theme'], $new['start'], $post_id ) || self::lock_owner( $new['theme'], $new['start'] ) === (int) $post_id );
+			if ( $free ) {
+				self::unlock_except( $post_id, $new['theme'], $new['start'] );
+			} else {
+				if ( $had_slot && 'cancelled' === $old['status'] ) {
+					// Ora a fost dată altui client cât timp rezervarea era anulată.
+					$notice       = 'Rezervarea a rămas „Anulată”: ora aleasă este ocupată de altă rezervare. Alege altă oră și salvează din nou.';
+					$status       = 'cancelled';
+					$new['start'] = $old['start'];
+					$new['theme'] = $old['theme'];
+				} elseif ( $had_slot ) {
 					$notice       = 'Ora aleasă este deja ocupată de altă rezervare. Rezervarea nu a fost mutată.';
 					$new['start'] = $old['start'];
 					$new['theme'] = $old['theme'];
@@ -701,9 +1067,6 @@ class STM_Bookings {
 					$draft  = true;
 					self::unlock( $post_id );
 				}
-			} elseif ( ! $owner ) {
-				self::unlock( $post_id );
-				self::lock( $new['theme'], $new['start'], $post_id );
 			}
 		} elseif ( 'cancelled' === $status || $draft ) {
 			self::unlock( $post_id );
@@ -713,6 +1076,7 @@ class STM_Bookings {
 		}
 
 		if ( $new['start'] !== $old['start'] ) {
+			delete_post_meta( $post_id, '_stm_remind_tries' );
 			$new['reminded'] = 0;
 		}
 
@@ -732,9 +1096,21 @@ class STM_Bookings {
 		);
 		add_action( 'save_post_' . STM_Helpers::CPT_BOOKING, array( __CLASS__, 'save_admin' ), 10, 2 );
 
+		if ( $stale ) {
+			$notice = 'Cât timp ai avut pagina deschisă, rezervarea a fost schimbată (de client sau din altă fereastră). Am păstrat starea ei de acum: ' . ( isset( STM_Helpers::STATUS_LABELS[ $status ] ) ? STM_Helpers::STATUS_LABELS[ $status ] : $status ) . ', ' . $new['start'] . '. Restul modificărilor tale s-au salvat.';
+		}
+		if ( ! $notice && $gift_notice ) {
+			$notice = $gift_notice;
+		}
+		if ( ! $notice && ! $draft && 'cancelled' !== $status && $new['start'] && STM_Helpers::clashes_other( $post_id, $new['theme'], $new['start'] ) ) {
+			$notice = 'Atenție: ora se suprapune cu altă rezervare. Rezervarea a fost salvată.';
+		}
 		if ( $notice ) {
 			set_transient( 'stm_notice_' . get_current_user_id(), $notice, 60 );
 		}
+		// Soldul cardurilor cadou (codul vechi și cel nou) se recalculează din rezervări.
+		STM_Giftcards::resync_code( $old['coupon'] );
+		STM_Giftcards::resync_code( $new['coupon'] );
 		if ( $draft ) {
 			return;
 		}
@@ -743,6 +1119,11 @@ class STM_Bookings {
 			do_action( 'stm_booking_created', $post_id );
 		} elseif ( $had_slot && $prev_status !== $status ) {
 			do_action( 'stm_booking_status', $post_id, $status, $prev_status );
+		} elseif ( $had_slot && 'cancelled' !== $status && ( $new['start'] !== $old['start'] || $new['theme'] !== $old['theme'] ) ) {
+			do_action( 'stm_booking_rescheduled', $post_id, $old['start'] );
+			if ( ! empty( $in['notify_move'] ) && $new['start'] > STM_Helpers::now()->format( 'Y-m-d H:i' ) ) {
+				STM_Emails::moved( $post_id, $old['start'] );
+			}
 		}
 	}
 
@@ -756,6 +1137,11 @@ class STM_Bookings {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		if ( isset( $_GET['stm_done'] ) ) {
 			echo '<div class="notice notice-success is-dismissible"><p>Statusul rezervării a fost actualizat.</p></div>';
+		}
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		if ( isset( $_GET['stm_protocol'] ) ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			echo '<div class="notice notice-success is-dismissible"><p>' . ( 'on' === $_GET['stm_protocol'] ? 'Ședința este acum protocol: ora rămâne ocupată, dar nu se mai adună la încasări.' : 'Ședința nu mai este protocol: se adună din nou la încasări.' ) . '</p></div>';
 		}
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		if ( isset( $_GET['stm_moved'] ) ) {
@@ -809,10 +1195,12 @@ class STM_Bookings {
 				break;
 			case 'stm_package':
 				echo esc_html( $b['package'] );
-				if ( $b['price'] ) {
+				if ( STM_Helpers::is_protocol( $b ) ) {
+					echo '<br><span class="stm-badge stm-badge--protocol" title="Nu se adună la încasări">Protocol</span>';
+				} elseif ( $b['price'] ) {
 					echo '<br><span class="stm-muted">' . esc_html( STM_Helpers::price_label( $b['price'] ) ) . '</span>';
 				}
-				if ( '' !== (string) $b['discount'] && (float) $b['discount'] > 0 ) {
+				if ( ! STM_Helpers::is_protocol( $b ) && '' !== (string) $b['discount'] && (float) $b['discount'] > 0 ) {
 					echo '<br><span class="stm-muted">cupon ' . esc_html( $b['coupon'] ) . ' −' . esc_html( STM_Helpers::money( $b['discount'] ) ) . ' → <strong>' . esc_html( STM_Helpers::money( $b['total'] ) ) . '</strong></span>';
 				}
 				if ( $b['notes'] ) {
@@ -873,13 +1261,23 @@ class STM_Bookings {
 		if ( 'stm_confirm' !== $action && 'stm_cancel' !== $action ) {
 			return $redirect;
 		}
-		$to = 'stm_confirm' === $action ? 'confirmed' : 'cancelled';
+		$to     = 'stm_confirm' === $action ? 'confirmed' : 'cancelled';
+		$done   = 0;
+		$failed = array();
 		foreach ( $ids as $id ) {
-			if ( current_user_can( 'edit_post', $id ) ) {
-				self::set_status( (int) $id, $to );
+			if ( ! current_user_can( 'edit_post', $id ) || get_post_meta( $id, '_stm_status', true ) === $to ) {
+				continue;
+			}
+			if ( self::set_status( (int) $id, $to ) ) {
+				++$done;
+			} else {
+				$failed[] = get_the_title( $id );
 			}
 		}
-		return add_query_arg( 'stm_done', 1, $redirect );
+		if ( $failed ) {
+			set_transient( 'stm_notice_' . get_current_user_id(), 'Nu au putut fi schimbate (ora e ocupată de altă rezervare sau cardul cadou nu mai are destui bani): ' . wp_specialchars_decode( implode( '; ', $failed ), ENT_QUOTES ) . '.', 60 );
+		}
+		return $done ? add_query_arg( 'stm_done', $done, $redirect ) : remove_query_arg( 'stm_done', $redirect );
 	}
 
 	public static function sortable( $columns ) {
@@ -956,6 +1354,12 @@ class STM_Bookings {
 				'value' => sanitize_key( $_GET['stm_status'] ),
 			);
 		}
+		if ( ! empty( $_GET['stm_ip'] ) ) {
+			$meta[] = array(
+				'key'   => '_stm_ip',
+				'value' => sanitize_text_field( wp_unslash( $_GET['stm_ip'] ) ),
+			);
+		}
 		$when = isset( $_GET['stm_when'] ) ? sanitize_key( $_GET['stm_when'] ) : self::default_when();
 		$past = 'past' === $when;
 		// phpcs:enable
@@ -997,10 +1401,66 @@ class STM_Bookings {
 			$move                = admin_url( 'edit.php?post_type=' . STM_Helpers::CPT_THEME . '&page=stm-dashboard&stm_move=' . $post->ID );
 			$actions['stm_move'] = '<a href="' . esc_url( $move ) . '">Schimbă data</a>';
 		}
+		if ( 'publish' === $post->post_status ) {
+			$on                      = (bool) get_post_meta( $post->ID, '_stm_protocol', true );
+			$actions['stm_protocol'] = '<a href="' . esc_url( self::protocol_url( $post->ID, ! $on ) ) . '">' . ( $on ? 'Scoate din protocol' : 'Protocol' ) . '</a>';
+		}
 		if ( 'cancelled' !== $status ) {
 			$actions['stm_cancel'] = '<a href="' . esc_url( $url( 'cancelled' ) ) . '" onclick="return confirm(\'Anulezi rezervarea? Clientul primește un email.\')">Anulează</a>';
 		}
 		return $actions;
+	}
+
+	/* ---------- Protocol (ședințe care nu se încasează) ---------- */
+
+	public static function protocol_url( $id, $on ) {
+		return wp_nonce_url( admin_url( 'admin-post.php?action=stm_protocol&id=' . (int) $id . '&on=' . ( $on ? 1 : 0 ) ), 'stm_protocol_' . (int) $id );
+	}
+
+	public static function handle_protocol() {
+		$id = isset( $_GET['id'] ) ? absint( $_GET['id'] ) : 0;
+		check_admin_referer( 'stm_protocol_' . $id );
+		if ( ! current_user_can( 'edit_post', $id ) || ! self::get( $id ) ) {
+			wp_die( 'Nu ai drepturi pentru această acțiune.' );
+		}
+		$on = ! empty( $_GET['on'] );
+		update_post_meta( $id, '_stm_protocol', $on ? 1 : '' );
+		// Descrierea din Google Calendar arată „protocol” în loc de preț.
+		if ( class_exists( 'STM_GCal' ) && 'publish' === get_post_status( $id ) ) {
+			STM_GCal::sync( $id );
+		}
+		$back = remove_query_arg( array( 'stm_done', 'stm_moved', 'stm_move', 'stm_protocol' ), wp_get_referer() ? wp_get_referer() : admin_url( 'edit.php?post_type=' . STM_Helpers::CPT_BOOKING ) );
+		wp_safe_redirect( add_query_arg( 'stm_protocol', $on ? 'on' : 'off', $back ) );
+		exit;
+	}
+
+	/** Câte rezervări (inclusiv anulate și din coș) au venit de la un IP. */
+	public static function count_by_ip( $ip ) {
+		$q = new WP_Query(
+			array(
+				'post_type'      => STM_Helpers::CPT_BOOKING,
+				'post_status'    => array( 'publish', 'trash' ),
+				'posts_per_page' => 1,
+				'fields'         => 'ids',
+				'meta_key'       => '_stm_ip', // phpcs:ignore WordPress.DB.SlowDBQuery
+				'meta_value'     => (string) $ip, // phpcs:ignore WordPress.DB.SlowDBQuery
+			)
+		);
+		return (int) $q->found_posts;
+	}
+
+	public static function handle_block_ip() {
+		$ip = isset( $_GET['ip'] ) ? sanitize_text_field( wp_unslash( $_GET['ip'] ) ) : '';
+		check_admin_referer( 'stm_block_ip_' . $ip );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'Nu ai drepturi pentru această acțiune.' );
+		}
+		$on = ! empty( $_GET['on'] );
+		if ( STM_Helpers::block_ip( $ip, $on ) ) {
+			set_transient( 'stm_notice_' . get_current_user_id(), $on ? 'IP-ul ' . $ip . ' a fost blocat: de la el nu se mai pot face rezervări online. Îl poți debloca din Setări.' : 'IP-ul ' . $ip . ' a fost deblocat.', 60 );
+		}
+		wp_safe_redirect( wp_get_referer() ? wp_get_referer() : admin_url( 'edit.php?post_type=' . STM_Helpers::CPT_BOOKING ) );
+		exit;
 	}
 
 	public static function handle_status() {
@@ -1010,10 +1470,13 @@ class STM_Bookings {
 			wp_die( 'Nu ai drepturi pentru această acțiune.' );
 		}
 		$to = isset( $_GET['to'] ) ? sanitize_key( $_GET['to'] ) : '';
-		if ( ! self::set_status( $id, $to ) && 'cancelled' !== $to ) {
-			set_transient( 'stm_notice_' . get_current_user_id(), 'Statusul nu a putut fi schimbat (ora poate fi ocupată de altă rezervare).', 60 );
+		$back = remove_query_arg( array( 'stm_done', 'stm_moved', 'stm_protocol' ), wp_get_referer() ? wp_get_referer() : admin_url( 'edit.php?post_type=' . STM_Helpers::CPT_BOOKING ) );
+		if ( get_post_meta( $id, '_stm_status', true ) === $to || self::set_status( $id, $to ) ) {
+			$back = add_query_arg( 'stm_done', 1, $back );
+		} else {
+			set_transient( 'stm_notice_' . get_current_user_id(), 'Statusul nu a putut fi schimbat: ora poate fi ocupată de altă rezervare, sau cardul cadou folosit nu mai are destui bani.', 60 );
 		}
-		wp_safe_redirect( add_query_arg( 'stm_done', 1, wp_get_referer() ? wp_get_referer() : admin_url( 'edit.php?post_type=' . STM_Helpers::CPT_BOOKING ) ) );
+		wp_safe_redirect( $back );
 		exit;
 	}
 }

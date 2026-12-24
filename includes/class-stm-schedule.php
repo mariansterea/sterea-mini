@@ -18,7 +18,33 @@ class STM_Schedule {
 	}
 
 	public static function menu() {
-		add_submenu_page( 'edit.php?post_type=' . STM_Helpers::CPT_THEME, 'Programul zilei', 'Programul zilei', 'edit_posts', 'stm-schedule', array( __CLASS__, 'render' ) );
+		add_submenu_page( 'edit.php?post_type=' . STM_Helpers::CPT_THEME, 'Programul zilei', 'Programul zilei', 'edit_others_posts', 'stm-schedule', array( __CLASS__, 'render' ) );
+	}
+
+	/**
+	 * Zilele unui eveniment: cele din program plus cele în care există rezervări mutate în afara lui.
+	 * Zilele din afara programului au 'extra' și ore goale (niciun slot).
+	 */
+	public static function days( $theme_id, $meta ) {
+		$days = array();
+		foreach ( (array) $meta['days'] as $d ) {
+			if ( ! empty( $d['date'] ) ) {
+				$days[ $d['date'] ] = $d;
+			}
+		}
+		foreach ( array_keys( STM_Helpers::taken( $theme_id ) ) as $key ) {
+			$date = substr( $key, 0, 10 );
+			if ( ! isset( $days[ $date ] ) ) {
+				$days[ $date ] = array(
+					'date'  => $date,
+					'from'  => '',
+					'to'    => '',
+					'extra' => 1,
+				);
+			}
+		}
+		ksort( $days );
+		return array_values( $days );
 	}
 
 	public static function render() {
@@ -34,10 +60,10 @@ class STM_Schedule {
 		$options = array();
 		$today   = STM_Helpers::now()->format( 'Y-m-d' );
 		foreach ( $themes as $t ) {
-			foreach ( STM_Helpers::theme_meta( $t->ID )['days'] as $d ) {
+			foreach ( self::days( $t->ID, STM_Helpers::theme_meta( $t->ID ) ) as $d ) {
 				$options[] = array(
 					'key'   => $t->ID . '|' . $d['date'],
-					'label' => get_the_title( $t ) . ' · ' . STM_Helpers::date_label( $d['date'] ),
+					'label' => get_the_title( $t ) . ' · ' . STM_Helpers::date_label( $d['date'] ) . ( empty( $d['extra'] ) ? '' : ' (în afara programului)' ),
 					'date'  => $d['date'],
 				);
 			}
@@ -84,7 +110,7 @@ class STM_Schedule {
 			$theme_id                = absint( $theme_id );
 			$meta                    = STM_Helpers::theme_meta( $theme_id );
 			$day                     = null;
-			foreach ( $meta['days'] as $d ) {
+			foreach ( self::days( $theme_id, $meta ) as $d ) {
 				if ( $d['date'] === $date ) {
 					$day = $d;
 				}
@@ -115,6 +141,7 @@ class STM_Schedule {
 					),
 				)
 			);
+			STM_Bookings::prime( $ids );
 			$by_time   = array();
 			$cancelled = 0;
 			foreach ( $ids as $id ) {
@@ -126,7 +153,12 @@ class STM_Schedule {
 				$by_time[ substr( $b['start'], 11, 5 ) ] = $b;
 			}
 			$slots   = STM_Helpers::day_slots( $meta, $day );
-			$booked  = count( $by_time );
+			// Orele rezervărilor mutate în afara programului apar și ele, la locul lor.
+			$times   = array_unique( array_merge( $slots, array_keys( $by_time ) ) );
+			sort( $times );
+			$busy    = STM_Helpers::busy();
+			$booked  = count( array_intersect( $slots, array_keys( $by_time ) ) );
+			$outside = count( $by_time ) - $booked;
 			$blocked = (array) $meta['blocked'];
 			$is_off  = STM_Helpers::is_day_off( $date );
 			$act     = function ( $what, $time ) use ( $theme_id, $date ) {
@@ -137,13 +169,13 @@ class STM_Schedule {
 			};
 			?>
 			<h2><?php echo esc_html( get_the_title( $theme_id ) ); ?> · <?php echo esc_html( STM_Helpers::date_label( $date ) ); ?></h2>
-			<p><?php echo esc_html( $meta['location'] ); ?> · <?php echo (int) $booked; ?> din <?php echo count( $slots ); ?> sloturi rezervate<?php echo $cancelled ? ' · ' . (int) $cancelled . ' anulate' : ''; ?><?php echo $is_off ? ' · <strong style="color:#8a1f1f">zi liberă (Setări), nu apare în formular</strong>' : ''; ?></p>
+			<p><?php echo esc_html( $meta['location'] ); ?> · <?php echo (int) $booked; ?> din <?php echo count( $slots ); ?> sloturi rezervate<?php echo $outside ? ' · ' . (int) $outside . ' în afara orelor din program' : ''; ?><?php echo $cancelled ? ' · ' . (int) $cancelled . ' anulate' : ''; ?><?php echo $is_off ? ' · <strong style="color:#8a1f1f">zi liberă (Setări), nu apare în formular</strong>' : ''; ?></p>
 			<table class="widefat striped stm-day-table">
 				<thead>
 					<tr><th>Ora</th><th>Client</th><th>Telefon</th><th>Pachet</th><th>Pers.</th><th>Observații</th><th class="stm-noprint">Status</th></tr>
 				</thead>
 				<tbody>
-				<?php foreach ( $slots as $time ) : ?>
+				<?php foreach ( $times as $time ) : ?>
 					<?php $b = isset( $by_time[ $time ] ) ? $by_time[ $time ] : null; ?>
 					<tr class="<?php echo $b ? '' : ( in_array( $date . ' ' . $time, $blocked, true ) ? 'stm-blocked' : 'stm-free' ); ?>">
 						<td><strong><?php echo esc_html( $time ); ?></strong></td>
@@ -156,6 +188,8 @@ class STM_Schedule {
 							<td class="stm-noprint"><span class="stm-badge stm-badge--<?php echo esc_attr( $b['status'] ); ?>"><?php echo esc_html( STM_Helpers::STATUS_LABELS[ $b['status'] ] ); ?></span></td>
 						<?php elseif ( isset( $taken[ $date . ' ' . $time ] ) ) : ?>
 							<td colspan="6"><em>Ocupat</em></td>
+						<?php elseif ( STM_Helpers::clashes( $busy, $date . ' ' . $time, $meta['duration'] ) ) : ?>
+							<td colspan="6" class="stm-muted"><em>Indisponibilă: se suprapune cu altă rezervare</em></td>
 						<?php elseif ( in_array( $date . ' ' . $time, $blocked, true ) ) : ?>
 							<td colspan="6" class="stm-blocked-cell">Blocată manual <a class="button button-small stm-noprint" href="<?php echo esc_url( $act( 'unblock', $time ) ); ?>">Deblochează</a></td>
 						<?php else : ?>
@@ -176,7 +210,7 @@ class STM_Schedule {
 	 * Blochează / deblochează o oră liberă (nu apare în formular, fără rezervare).
 	 */
 	public static function handle_block() {
-		if ( ! current_user_can( 'edit_posts' ) ) {
+		if ( ! current_user_can( 'edit_others_posts' ) ) {
 			wp_die( 'Nu ai acces.' );
 		}
 		check_admin_referer( 'stm_block' );
@@ -200,7 +234,7 @@ class STM_Schedule {
 	 * Export: document A4 (print / salvare ca PDF) cu programările unui eveniment.
 	 */
 	public static function export() {
-		if ( ! current_user_can( 'edit_posts' ) ) {
+		if ( ! current_user_can( 'edit_others_posts' ) ) {
 			wp_die( 'Nu ai acces.' );
 		}
 		check_admin_referer( 'stm_export' );
@@ -213,7 +247,7 @@ class STM_Schedule {
 		$phone    = STM_Helpers::get( 'contact_phone' );
 
 		$days = array();
-		foreach ( $meta['days'] as $d ) {
+		foreach ( self::days( $theme_id, $meta ) as $d ) {
 			if ( 'all' === $only_day || $d['date'] === $only_day ) {
 				$days[] = $d;
 			}
@@ -239,6 +273,7 @@ class STM_Schedule {
 				),
 			)
 		);
+		STM_Bookings::prime( $ids );
 		$bookings = array();
 		foreach ( $ids as $id ) {
 			$b = STM_Bookings::get( $id );
@@ -259,10 +294,12 @@ class STM_Schedule {
 			$n     = 0;
 			$p     = 0;
 			$s     = 0;
+			$free  = count( $slots );
 			foreach ( $slots as $time ) {
 				$key = $day['date'] . ' ' . $time;
 				$b   = isset( $bookings[ $key ] ) ? $bookings[ $key ] : null;
 				if ( $b ) {
+					--$free;
 					++$n;
 					$p += (int) $b['people'];
 					$s += STM_Helpers::amount( $b );
@@ -303,6 +340,7 @@ class STM_Schedule {
 				'p'     => $p,
 				's'     => $s,
 				'slots' => count( $slots ),
+				'free'  => $free,
 			);
 		}
 
@@ -408,7 +446,7 @@ class STM_Schedule {
 						<td class="time"><?php echo esc_html( $time ); ?></td>
 						<td class="name"><?php echo esc_html( $b['name'] ); ?><?php echo $b['email'] ? '<small>' . esc_html( $b['email'] ) . '</small>' : ''; ?></td>
 						<td><?php echo esc_html( $b['phone'] ); ?></td>
-						<td><?php echo esc_html( $b['package'] ); ?><?php echo STM_Helpers::amount( $b ) > 0 ? '<small>' . esc_html( STM_Helpers::money( STM_Helpers::amount( $b ) ) ) . ( ! empty( $b['coupon'] ) ? ' (' . esc_html( $b['coupon'] ) . ')' : '' ) . '</small>' : ''; ?></td>
+						<td><?php echo esc_html( $b['package'] ); ?><?php echo STM_Helpers::is_protocol( $b ) ? '<small>protocol</small>' : ( STM_Helpers::amount( $b ) > 0 ? '<small>' . esc_html( STM_Helpers::money( STM_Helpers::amount( $b ) ) ) . ( ! empty( $b['coupon'] ) ? ' (' . esc_html( $b['coupon'] ) . ')' : '' ) . '</small>' : '' ); ?></td>
 						<td><?php echo (int) $b['people']; ?></td>
 						<td class="notes"><?php echo esc_html( $b['notes'] ); ?></td>
 						<td><span class="badge <?php echo esc_attr( $b['status'] ); ?>"><?php echo esc_html( STM_Helpers::STATUS_LABELS[ $b['status'] ] ); ?></span></td>
@@ -429,11 +467,11 @@ class STM_Schedule {
 			<div class="doc">Generat <?php echo esc_html( $gen ); ?><br>Pagina <?php echo (int) ( $i + 1 ); ?> din <?php echo count( $pages ); ?></div>
 		</div>
 		<h1><?php echo esc_html( $title ); ?></h1>
-		<p class="date"><?php echo esc_html( STM_Helpers::date_label( $day['date'] ) ); ?> · <?php echo esc_html( $day['from'] ); ?> - <?php echo esc_html( $day['to'] ); ?></p>
+		<p class="date"><?php echo esc_html( STM_Helpers::date_label( $day['date'] ) ); ?><?php echo empty( $day['extra'] ) ? ' · ' . esc_html( $day['from'] ) . ' - ' . esc_html( $day['to'] ) : ' · în afara programului'; ?></p>
 		<p class="place"><?php echo esc_html( $meta['location'] ); ?><?php echo $meta['address'] ? ', ' . esc_html( $meta['address'] ) : ''; ?><?php echo $phone ? ' · Tel. ' . esc_html( $phone ) : ''; ?></p>
 		<div class="stats">
 			<div class="stat"><b><?php echo (int) $pg['n']; ?> / <?php echo (int) $pg['slots']; ?></b><span>Sloturi rezervate</span></div>
-			<div class="stat"><b><?php echo (int) ( $pg['slots'] - $pg['n'] ); ?></b><span>Sloturi libere</span></div>
+			<div class="stat"><b><?php echo (int) $pg['free']; ?></b><span>Sloturi libere</span></div>
 			<div class="stat"><b><?php echo (int) $pg['p']; ?></b><span>Persoane</span></div>
 			<div class="stat"><b><?php echo number_format( $pg['s'], 0, ',', '.' ); ?> lei</b><span>Valoare rezervări</span></div>
 		</div>
@@ -447,7 +485,7 @@ class STM_Schedule {
 					<?php if ( $b ) : ?>
 						<td class="name"><?php echo esc_html( $b['name'] ); ?><?php echo $b['email'] ? '<small>' . esc_html( $b['email'] ) . '</small>' : ''; ?></td>
 						<td><?php echo esc_html( $b['phone'] ); ?></td>
-						<td><?php echo esc_html( $b['package'] ); ?><?php echo STM_Helpers::amount( $b ) > 0 ? '<small>' . esc_html( STM_Helpers::money( STM_Helpers::amount( $b ) ) ) . ( ! empty( $b['coupon'] ) ? ' (' . esc_html( $b['coupon'] ) . ')' : '' ) . '</small>' : ''; ?></td>
+						<td><?php echo esc_html( $b['package'] ); ?><?php echo STM_Helpers::is_protocol( $b ) ? '<small>protocol</small>' : ( STM_Helpers::amount( $b ) > 0 ? '<small>' . esc_html( STM_Helpers::money( STM_Helpers::amount( $b ) ) ) . ( ! empty( $b['coupon'] ) ? ' (' . esc_html( $b['coupon'] ) . ')' : '' ) . '</small>' : '' ); ?></td>
 						<td><?php echo (int) $b['people']; ?></td>
 						<td class="notes"><?php echo esc_html( $b['notes'] ); ?></td>
 						<td><span class="badge <?php echo esc_attr( $b['status'] ); ?>"><?php echo esc_html( STM_Helpers::STATUS_LABELS[ $b['status'] ] ); ?></span></td>
@@ -544,7 +582,7 @@ class STM_Schedule {
 	 * Export Excel (.xlsx) al rezervărilor, cu filtrele din listă.
 	 */
 	public static function export_xlsx() {
-		if ( ! current_user_can( 'edit_posts' ) ) {
+		if ( ! current_user_can( 'edit_others_posts' ) ) {
 			wp_die( 'Nu ai acces.' );
 		}
 		check_admin_referer( 'stm_export' );
@@ -577,6 +615,7 @@ class STM_Schedule {
 			)
 		);
 
+		STM_Bookings::prime( $ids );
 		$rows   = array();
 		$titles = array();
 		foreach ( $ids as $id ) {
@@ -601,7 +640,7 @@ class STM_Schedule {
 				$b['name'],
 				$b['phone'],
 				$b['email'],
-				$b['package'],
+				$b['package'] . ( STM_Helpers::is_protocol( $b ) ? ' (protocol)' : '' ),
 				STM_Helpers::amount( $b ),
 				(int) $b['people'],
 				$b['notes'],

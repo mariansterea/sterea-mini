@@ -38,6 +38,10 @@ class STM_Giftcards {
 		// Folosirea cardului la rezervare.
 		add_action( 'stm_booking_created', array( __CLASS__, 'on_booking_created' ) );
 		add_action( 'stm_booking_status', array( __CLASS__, 'on_booking_status' ), 10, 3 );
+		// Rezervare mutată în coș / ștearsă definitiv: soldul cardului se recalculează după.
+		add_action( 'trashed_post', array( __CLASS__, 'on_booking_gone' ) );
+		add_action( 'before_delete_post', array( __CLASS__, 'remember_deleted' ) );
+		add_action( 'deleted_post', array( __CLASS__, 'on_booking_gone' ) );
 
 		// Admin.
 		add_action( 'add_meta_boxes', array( __CLASS__, 'meta_boxes' ) );
@@ -72,6 +76,7 @@ class STM_Giftcards {
 				'supports'        => array( 'title' ),
 				'capability_type' => 'post',
 				'map_meta_cap'    => true,
+				'capabilities'    => STM_Helpers::caps(),
 				'rewrite'         => false,
 				'query_var'       => false,
 			)
@@ -115,6 +120,7 @@ class STM_Giftcards {
 			'file'            => '',
 			'auto'            => 0,
 			'paid_at'         => '',
+			'manual'          => '', // „Folosit” pus de mână: 1; 'old' = de dinainte de 1.10.0, de verificat (vezi to_review)
 		);
 	}
 
@@ -203,12 +209,18 @@ class STM_Giftcards {
 			}
 			$package = null;
 			foreach ( $theme['packages'] as $p ) {
-				if ( $p['id'] === (int) ( isset( $in['package'] ) ? $in['package'] : -1 ) ) {
+				if ( $p['id'] === ( isset( $in['package'] ) && is_numeric( $in['package'] ) ? (int) $in['package'] : -1 ) ) {
 					$package = $p;
 				}
 			}
 			if ( ! $package || STM_Helpers::to_number( $package['price'] ) <= 0 ) {
 				return new WP_Error( 'stm_gift_package', 'Alege pachetul.', array( 'status' => 400 ) );
+			}
+			if ( ! empty( $in['package_name'] ) && sanitize_text_field( $in['package_name'] ) !== $package['name'] ) {
+				return new WP_Error( 'stm_gift_package', 'Pachetele s-au schimbat între timp. Alege din nou pachetul.', array( 'status' => 409 ) );
+			}
+			if ( isset( $in['package_price'] ) && '' !== (string) $in['package_price'] && STM_Helpers::to_number( $in['package_price'] ) !== STM_Helpers::to_number( $package['price'] ) ) {
+				return new WP_Error( 'stm_gift_package', 'Prețul pachetului s-a schimbat între timp. Verifică prețul și alege din nou pachetul.', array( 'status' => 409 ) );
 			}
 			// Un eveniment fără zile viitoare: cardul ar expira înainte să poată fi folosit.
 			if ( empty( $theme['days'] ) ) {
@@ -322,12 +334,14 @@ class STM_Giftcards {
 	public static function issue( $id, $auto ) {
 		$m              = self::meta( $id );
 		$m['status']    = 'paid';
+		$m['manual']    = '';
 		$m['issued']    = STM_Helpers::now()->format( 'Y-m-d' );
 		$m['expires']   = $m['expires'] ? $m['expires'] : self::expiry_for( $m );
-		$m['remaining'] = $m['value'];
 		$m['auto']      = $auto ? 1 : 0;
 		$m['paid_at']   = $auto ? '' : STM_Helpers::now()->format( 'Y-m-d H:i' );
 		update_post_meta( $id, self::META, $m );
+		// Soldul = valoarea minus rezervările active cu acest cod (un card reactivat nu revine plin).
+		self::resync( $id, false );
 		self::build_files( $id );
 		self::send_card( $id, 'buyer' );
 		if ( $m['recipient_email'] && ! $m['send_at'] ) {
@@ -528,7 +542,11 @@ class STM_Giftcards {
 		if ( $price <= 0 ) {
 			return $fail( 'Pachetul nu are preț, cardul nu se poate aplica.' );
 		}
-		$discount = round( min( $price, (float) $m['remaining'] ), 2 );
+		$left = self::balance( $id );
+		if ( $left <= 0 ) {
+			return $fail( 'Cardul cadou a fost deja folosit.' );
+		}
+		$discount = round( min( $price, $left ), 2 );
 		return array(
 			'ok'       => true,
 			'message'  => 'Card cadou aplicat.',
@@ -540,46 +558,204 @@ class STM_Giftcards {
 		);
 	}
 
-	public static function on_booking_created( $booking_id ) {
-		$b = STM_Bookings::get( $booking_id );
-		if ( ! $b || empty( $b['coupon'] ) ) {
-			return;
+	/* ---------- Soldul cardului: calculat mereu din rezervări ---------- */
+
+	/**
+	 * Suma folosită din card: reducerile rezervărilor publicate și neanulate care au acest cod.
+	 *
+	 * @param int $exclude Rezervare de lăsat deoparte (cea care se reactivează / se restaurează).
+	 */
+	public static function used_amount( $id, $exclude = 0 ) {
+		$ids = get_posts(
+			array(
+				'post_type'   => STM_Helpers::CPT_BOOKING,
+				'post_status' => 'publish',
+				'numberposts' => -1,
+				'fields'      => 'ids',
+				'meta_query'  => array( // phpcs:ignore WordPress.DB.SlowDBQuery
+					array(
+						'key'   => '_stm_coupon',
+						'value' => self::code( $id ),
+					),
+					array(
+						'key'     => '_stm_status',
+						'value'   => 'cancelled',
+						'compare' => '!=',
+					),
+				),
+			)
+		);
+		STM_Bookings::prime( $ids );
+		$sum = 0.0;
+		foreach ( $ids as $bid ) {
+			if ( (int) $bid !== (int) $exclude ) {
+				$sum += (float) get_post_meta( $bid, '_stm_discount', true );
+			}
 		}
-		$id = self::find( $b['coupon'] );
-		if ( ! $id ) {
-			return;
-		}
+		return round( $sum, 2 );
+	}
+
+	public static function balance( $id, $exclude = 0 ) {
+		return max( 0, round( (float) self::meta( $id )['value'] - self::used_amount( $id, $exclude ), 2 ) );
+	}
+
+	/**
+	 * Recalculează soldul (și „Folosit”/„Plătit”) din rezervări: la anulare, banii revin pe card și
+	 * cardul se poate folosi din nou. Cardurile neplătite, anulate sau expirate nu se ating; un card
+	 * marcat de mână „Folosit” rămâne așa.
+	 *
+	 * @param bool $touch_status false = doar soldul (ex. la salvarea manuală din admin).
+	 */
+	public static function resync( $id, $touch_status = true ) {
 		$m = self::meta( $id );
-		if ( 'paid' !== $m['status'] ) {
+		if ( ! in_array( $m['status'], array( 'paid', 'used' ), true ) ) {
 			return;
 		}
-		$m['remaining'] = max( 0, round( (float) $m['remaining'] - (float) $b['discount'], 2 ) );
-		$m['booking']   = (int) $booking_id;
-		$m['status']    = $m['remaining'] > 0 ? 'paid' : 'used';
+		$used           = self::used_amount( $id );
+		$m['remaining'] = max( 0, round( (float) $m['value'] - $used, 2 ) );
+		if ( $touch_status && ! ( 'used' === $m['status'] && $m['manual'] ) ) {
+			$m['status'] = $m['remaining'] > 0 ? 'paid' : 'used';
+		}
 		update_post_meta( $id, self::META, $m );
 	}
 
-	public static function on_booking_status( $booking_id, $status, $old ) {
-		if ( 'cancelled' !== $status ) {
+	public static function resync_code( $code ) {
+		$id = $code ? self::find( $code ) : null;
+		if ( $id ) {
+			self::resync( $id );
+		}
+	}
+
+	/** Recalculează toate cardurile (o dată, la actualizarea pluginului). */
+	public static function resync_all() {
+		$ids = get_posts(
+			array(
+				'post_type'   => self::CPT,
+				'post_status' => 'publish',
+				'numberposts' => -1,
+				'fields'      => 'ids',
+			)
+		);
+		foreach ( $ids as $id ) {
+			self::flag_old( $id );
+			self::resync( $id );
+		}
+	}
+
+	/**
+	 * Carduri „Folosit” de dinainte de 1.10.0, care mai au bani. Nu se știe dacă au fost marcate de mână
+	 * sau au rămas blocate după o rezervare anulată (o greșeală a versiunilor vechi), așa că nu le
+	 * reactivăm singuri: cele cu o rezervare anulată sau ștearsă apar în Dashboard și hotărăște fotograful.
+	 */
+	private static function flag_old( $id ) {
+		$raw = get_post_meta( $id, self::META, true );
+		if ( ! is_array( $raw ) || isset( $raw['manual'] ) || ! isset( $raw['status'] ) || 'used' !== $raw['status'] || self::balance( $id ) <= 0 ) {
 			return;
 		}
-		$b = STM_Bookings::get( $booking_id );
-		if ( ! $b || empty( $b['coupon'] ) ) {
-			return;
+		$gone          = get_posts(
+			array(
+				'post_type'   => STM_Helpers::CPT_BOOKING,
+				'post_status' => array( 'publish', 'trash' ),
+				'numberposts' => 1,
+				'fields'      => 'ids',
+				'meta_key'    => '_stm_coupon', // phpcs:ignore WordPress.DB.SlowDBQuery
+				'meta_value'  => self::code( $id ), // phpcs:ignore WordPress.DB.SlowDBQuery
+			)
+		);
+		// Rezervarea a putut fi ștearsă definitiv (coșul se golește la 30 de zile); cardul ține minte că a avut una.
+		$raw['manual'] = $gone || ! empty( $raw['booking'] ) ? 'old' : 1;
+		update_post_meta( $id, self::META, $raw );
+	}
+
+	/** Cardurile de verificat de fotograf (vezi flag_old). */
+	public static function to_review() {
+		$ids = get_posts(
+			array(
+				'post_type'   => self::CPT,
+				'post_status' => 'publish',
+				'numberposts' => -1,
+				'fields'      => 'ids',
+				'meta_query'  => array( // phpcs:ignore WordPress.DB.SlowDBQuery
+					array(
+						'key'     => self::META,
+						'value'   => '"manual";s:3:"old"',
+						'compare' => 'LIKE',
+					),
+				),
+			)
+		);
+		return array_values(
+			array_filter(
+				$ids,
+				function ( $id ) {
+					return 'used' === self::meta( $id )['status'] && self::balance( $id ) > 0;
+				}
+			)
+		);
+	}
+
+	/** „Reactivează cardul” / „Rămâne folosit” din Dashboard. */
+	public static function review( $id, $active ) {
+		$m           = self::meta( $id );
+		$m['manual'] = $active ? '' : 1;
+		update_post_meta( $id, self::META, $m );
+		self::resync( $id );
+	}
+
+	/**
+	 * O rezervare anulată / din coș poate redeveni activă? Nu, dacă reducerea ei dintr-un card
+	 * cadou nu mai încape în soldul rămas (cardul a fost folosit între timp la altă rezervare).
+	 */
+	public static function can_reactivate( $b ) {
+		if ( empty( $b['coupon'] ) || (float) $b['discount'] <= 0 ) {
+			return true;
 		}
 		$id = self::find( $b['coupon'] );
 		if ( ! $id ) {
-			return;
+			return true; // Cupon obișnuit, nu card cadou.
 		}
 		$m = self::meta( $id );
-		if ( (int) $m['booking'] !== (int) $booking_id || ! in_array( $m['status'], array( 'used', 'paid' ), true ) ) {
-			return;
+		if ( ! in_array( $m['status'], array( 'paid', 'used' ), true ) ) {
+			return false;
 		}
-		// Rezervarea anulată eliberează valoarea folosită.
-		$m['remaining'] = min( (float) $m['value'], round( (float) $m['remaining'] + (float) $b['discount'], 2 ) );
-		$m['booking']   = 0;
-		$m['status']    = 'paid';
-		update_post_meta( $id, self::META, $m );
+		return (float) $b['discount'] <= self::balance( $id, isset( $b['id'] ) ? (int) $b['id'] : 0 ) + 0.001;
+	}
+
+	public static function on_booking_created( $booking_id ) {
+		$b = STM_Bookings::get( $booking_id );
+		if ( $b && ! empty( $b['coupon'] ) ) {
+			$id = self::find( $b['coupon'] );
+			if ( $id ) {
+				$m            = self::meta( $id );
+				$m['booking'] = (int) $booking_id;
+				update_post_meta( $id, self::META, $m );
+				self::resync( $id );
+			}
+		}
+	}
+
+	public static function on_booking_status( $booking_id, $status, $old ) {
+		$b = STM_Bookings::get( $booking_id );
+		if ( $b ) {
+			self::resync_code( $b['coupon'] );
+		}
+	}
+
+	private static $deleted_codes = array();
+
+	public static function remember_deleted( $post_id ) {
+		if ( get_post_type( $post_id ) === STM_Helpers::CPT_BOOKING ) {
+			self::$deleted_codes[ $post_id ] = (string) get_post_meta( $post_id, '_stm_coupon', true );
+		}
+	}
+
+	public static function on_booking_gone( $post_id ) {
+		if ( isset( self::$deleted_codes[ $post_id ] ) ) {
+			self::resync_code( self::$deleted_codes[ $post_id ] );
+			unset( self::$deleted_codes[ $post_id ] );
+		} elseif ( get_post_type( $post_id ) === STM_Helpers::CPT_BOOKING ) {
+			self::resync_code( (string) get_post_meta( $post_id, '_stm_coupon', true ) );
+		}
 	}
 
 	/* ---------- Emailuri ---------- */
@@ -734,10 +910,11 @@ class STM_Giftcards {
 			array(
 				'post_type'   => self::CPT,
 				'post_status' => 'publish',
-				'numberposts' => 200,
+				'numberposts' => -1,
 				'fields'      => 'ids',
 			)
 		);
+		STM_Bookings::prime( $ids );
 		foreach ( $ids as $id ) {
 			$m = self::meta( $id );
 			if ( 'paid' === $m['status'] && $m['recipient_email'] && $m['send_at'] && ! $m['sent_recipient'] && $m['send_at'] <= $today ) {
@@ -775,7 +952,7 @@ class STM_Giftcards {
 		if ( STM_Rest::rate_limited( 'gift', 5 ) ) {
 			return new WP_Error( 'stm_limit', 'Prea multe încercări. Încearcă din nou mai târziu sau sună-ne.', array( 'status' => 429 ) );
 		}
-		$fields = array( 'kind', 'theme', 'package', 'amount', 'occasion', 'to', 'from', 'message', 'buyer_name', 'buyer_email', 'buyer_phone', 'recipient_email', 'send_at', 'consent' );
+		$fields = array( 'kind', 'theme', 'package', 'package_name', 'package_price', 'amount', 'occasion', 'to', 'from', 'message', 'buyer_name', 'buyer_email', 'buyer_phone', 'recipient_email', 'send_at', 'consent' );
 		$clean  = array();
 		foreach ( $fields as $f ) {
 			$clean[ $f ] = isset( $in[ $f ] ) && is_scalar( $in[ $f ] ) ? (string) $in[ $f ] : '';
@@ -946,6 +1123,11 @@ class STM_Giftcards {
 			case 'rebuild':
 				$msg = self::build_files( $id ) ? 'Fișierele cardului au fost regenerate.' : 'Fișierele nu au putut fi generate (verifică extensia GD).';
 				break;
+			case 'review_on':
+			case 'review_off':
+				self::review( $id, 'review_on' === $do );
+				$msg = 'review_on' === $do ? 'Cardul ' . self::code( $id ) . ' poate fi folosit din nou (sold ' . STM_Helpers::money( self::balance( $id ) ) . ').' : 'Cardul ' . self::code( $id ) . ' rămâne „Folosit”.';
+				break;
 			case 'cancel':
 				self::set_status( $id, 'cancelled' );
 				$msg = 'Cardul a fost anulat.';
@@ -1050,6 +1232,7 @@ class STM_Giftcards {
 		$m = self::meta( $post->ID );
 		?>
 		<p><strong>Cod:</strong> <code><?php echo esc_html( self::code( $post->ID ) ); ?></code></p>
+		<input type="hidden" name="stmg[seen]" value="<?php echo esc_attr( $m['status'] ); ?>">
 		<p><label for="stmg-status"><strong>Status</strong></label><br>
 		<select id="stmg-status" name="stmg[status]">
 			<?php foreach ( self::STATUSES as $k => $label ) : ?>
@@ -1131,7 +1314,15 @@ class STM_Giftcards {
 		if ( $was_new ) {
 			$m['token'] = wp_generate_password( 32, false, false );
 		}
+		if ( ! $was_new && isset( $in['seen'] ) && $in['seen'] === $status ) {
+			$status = $m['status']; // Statusul nu a fost schimbat în pagină: rămâne cel de acum (cardul a putut fi folosit sau eliberat între timp).
+		}
 		if ( isset( self::STATUSES[ $status ] ) ) {
+			if ( 'used' !== $status ) {
+				$m['manual'] = '';
+			} elseif ( 'used' !== $m['status'] ) {
+				$m['manual'] = 1;
+			}
 			if ( 'paid' === $status && 'paid' !== $m['status'] && ! $m['issued'] ) {
 				$m['issued'] = STM_Helpers::now()->format( 'Y-m-d' );
 			}
@@ -1153,6 +1344,8 @@ class STM_Giftcards {
 			wp_update_post( array( 'ID' => $post_id, 'post_title' => $code ) );
 			add_action( 'save_post_' . self::CPT, array( __CLASS__, 'save' ), 10, 2 );
 		}
+		// Soldul nu se mai resetează la valoare: se calculează din rezervările active.
+		self::resync( $post_id, false );
 		if ( 'pending' !== $m['status'] && $m['file'] ) {
 			self::build_files( $post_id );
 		}

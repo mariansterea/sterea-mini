@@ -78,7 +78,7 @@ class STM_Frontend {
 		);
 
 		return sprintf(
-			'<div class="stm-app" data-api="%s" data-theme="%d" data-config="%s" aria-live="polite"><p class="stm-loading"><span class="stm-spinner"></span>Se încarcă programul…</p><noscript>Pentru rezervare este nevoie de JavaScript activat în browser.</noscript></div>',
+			'<div class="stm-app" data-api="%s" data-theme="%d" data-config="%s"><p class="stm-loading" role="status"><span class="stm-spinner"></span>Se încarcă programul…</p><noscript>Pentru rezervare este nevoie de JavaScript activat în browser.</noscript></div>',
 			esc_url( $api ),
 			absint( $atts['id'] ),
 			esc_attr( wp_json_encode( $config ) )

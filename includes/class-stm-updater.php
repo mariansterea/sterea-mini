@@ -14,6 +14,10 @@ class STM_Updater {
 
 	const REPO      = 'mariansterea/sterea-mini';
 	const TRANSIENT = 'stm_github_release';
+	const LAST      = 'stm_github_last'; // ultimul răspuns bun
+
+	/** @var string De ce nu a mers ultima verificare. */
+	private static $error = '';
 
 	public static function init() {
 		add_filter( 'update_plugins_github.com', array( __CLASS__, 'check' ), 10, 3 );
@@ -24,45 +28,97 @@ class STM_Updater {
 	}
 
 	/**
-	 * Ultimul release din GitHub (cache 6 ore).
+	 * Ultimul release din GitHub (cache 6 ore). Dacă GitHub nu răspunde, rămâne ultimul rezultat bun
+	 * și se încearcă din nou după 15 minute, nu după 6 ore.
 	 */
 	public static function release( $force = false ) {
 		$cached = get_site_transient( self::TRANSIENT );
 		if ( ! $force && is_array( $cached ) ) {
 			return $cached;
 		}
-		$res = wp_remote_get(
-			'https://api.github.com/repos/' . self::REPO . '/releases/latest',
-			array(
-				'timeout' => 10,
-				'headers' => array(
-					'Accept'     => 'application/vnd.github+json',
-					'User-Agent' => 'sterea-mini/' . STM_VERSION . '; ' . home_url( '/' ),
-				),
+		self::$error = '';
+		$data        = self::from_api();
+		if ( ! $data ) {
+			// API-ul are o limită de 60 de cereri pe oră pentru o adresă IP, împărțită de toate site-urile
+			// de pe același hosting. Pagina de release-uri nu o are.
+			$data = self::from_web();
+		}
+		if ( $data ) {
+			self::$error = '';
+			update_site_option( self::LAST, $data );
+			set_site_transient( self::TRANSIENT, $data, 6 * HOUR_IN_SECONDS );
+			return $data;
+		}
+		$last = get_site_option( self::LAST, array() );
+		$last = is_array( $last ) ? $last : array();
+		set_site_transient( self::TRANSIENT, $last, 15 * MINUTE_IN_SECONDS );
+		return $last;
+	}
+
+	private static function request( $url, $args = array() ) {
+		return wp_remote_request(
+			$url,
+			$args + array(
+				'method'     => 'GET',
+				'timeout'    => 10,
+				'user-agent' => 'sterea-mini/' . STM_VERSION,
 			)
 		);
-		$data = array();
-		if ( ! is_wp_error( $res ) && 200 === wp_remote_retrieve_response_code( $res ) ) {
-			$json = json_decode( wp_remote_retrieve_body( $res ), true );
-			if ( is_array( $json ) && ! empty( $json['tag_name'] ) ) {
-				$package = $json['zipball_url'];
-				foreach ( (array) ( isset( $json['assets'] ) ? $json['assets'] : array() ) as $a ) {
-					if ( ! empty( $a['browser_download_url'] ) && preg_match( '/\.zip$/i', $a['name'] ) ) {
-						$package = $a['browser_download_url'];
-						break;
-					}
-				}
-				$data = array(
-					'version' => ltrim( (string) $json['tag_name'], 'vV' ),
-					'package' => $package,
-					'url'     => $json['html_url'],
-					'notes'   => isset( $json['body'] ) ? (string) $json['body'] : '',
-					'date'    => isset( $json['published_at'] ) ? substr( $json['published_at'], 0, 10 ) : '',
-				);
+	}
+
+	private static function from_api() {
+		$res = self::request( 'https://api.github.com/repos/' . self::REPO . '/releases/latest', array( 'headers' => array( 'Accept' => 'application/vnd.github+json' ) ) );
+		if ( is_wp_error( $res ) ) {
+			self::$error = $res->get_error_message();
+			return array();
+		}
+		$code = (int) wp_remote_retrieve_response_code( $res );
+		$json = json_decode( wp_remote_retrieve_body( $res ), true );
+		if ( 200 !== $code || ! is_array( $json ) || empty( $json['tag_name'] ) ) {
+			self::$error = 'GitHub a răspuns cu codul ' . $code . ( in_array( $code, array( 403, 429 ), true ) ? ' (prea multe cereri de pe serverul de hosting)' : '' );
+			return array();
+		}
+		$package = $json['zipball_url'];
+		foreach ( (array) ( isset( $json['assets'] ) ? $json['assets'] : array() ) as $a ) {
+			if ( ! empty( $a['browser_download_url'] ) && preg_match( '/\.zip$/i', $a['name'] ) ) {
+				$package = $a['browser_download_url'];
+				break;
 			}
 		}
-		set_site_transient( self::TRANSIENT, $data, 6 * HOUR_IN_SECONDS );
-		return $data;
+		return array(
+			'version' => ltrim( (string) $json['tag_name'], 'vV' ),
+			'package' => $package,
+			'url'     => $json['html_url'],
+			'notes'   => isset( $json['body'] ) ? (string) $json['body'] : '',
+			'date'    => isset( $json['published_at'] ) ? substr( $json['published_at'], 0, 10 ) : '',
+		);
+	}
+
+	/**
+	 * Fără API: github.com/…/releases/latest redirecționează spre …/releases/tag/vX.Y.Z.
+	 */
+	private static function from_web() {
+		$base = 'https://github.com/' . self::REPO . '/releases/';
+		$res  = self::request( $base . 'latest', array( 'method' => 'HEAD', 'redirection' => 0 ) );
+		$to   = is_wp_error( $res ) ? '' : (string) wp_remote_retrieve_header( $res, 'location' );
+		if ( ! preg_match( '#^https://github\.com/' . preg_quote( self::REPO, '#' ) . '/releases/tag/([vV]?(\d+(?:\.\d+){1,3}))$#', $to, $m ) ) {
+			return array();
+		}
+		$package = 'https://github.com/' . self::REPO . '/archive/refs/tags/' . $m[1] . '.zip';
+		foreach ( array( 'sterea-mini-' . $m[2] . '.zip', 'sterea-mini.zip' ) as $file ) {
+			$head = self::request( $base . 'download/' . $m[1] . '/' . $file, array( 'method' => 'HEAD', 'redirection' => 0 ) );
+			if ( ! is_wp_error( $head ) && in_array( (int) wp_remote_retrieve_response_code( $head ), array( 200, 302 ), true ) ) {
+				$package = $base . 'download/' . $m[1] . '/' . $file;
+				break;
+			}
+		}
+		return array(
+			'version' => $m[2],
+			'package' => $package,
+			'url'     => $to,
+			'notes'   => 'Noutățile sunt pe pagina versiunii: ' . $to,
+			'date'    => '',
+		);
 	}
 
 	/**
@@ -150,8 +206,16 @@ class STM_Updater {
 		}
 		check_admin_referer( 'stm_check_update' );
 		delete_site_transient( self::TRANSIENT );
-		self::release( true );
+		$r = self::release( true );
 		delete_site_transient( 'update_plugins' );
+		if ( self::$error ) {
+			$msg = 'Sterea Mini-Ședințe: nu am putut verifica versiunea nouă. ' . self::$error . '. Încearcă din nou mai târziu sau încarcă arhiva .zip din Module → Adaugă modul.';
+		} elseif ( ! empty( $r['version'] ) && version_compare( $r['version'], STM_VERSION, '>' ) ) {
+			$msg = 'Sterea Mini-Ședințe: versiunea ' . $r['version'] . ' este disponibilă.';
+		} else {
+			$msg = 'Sterea Mini-Ședințe: ai deja ultima versiune publicată (' . STM_VERSION . ').';
+		}
+		set_transient( 'stm_notice_' . get_current_user_id(), $msg, 60 );
 		wp_safe_redirect( admin_url( 'plugins.php' ) );
 		exit;
 	}
