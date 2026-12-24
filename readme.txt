@@ -1,7 +1,7 @@
 === Sterea Mini-Ședințe ===
 Requires at least: 6.0
 Requires PHP: 7.4
-Stable tag: 1.9.5
+Stable tag: 1.10.0
 License: GPLv2 or later
 
 Rezervări pentru mini-ședințe foto, pe evenimente cu date fixe.
@@ -20,7 +20,9 @@ Rezervări pentru mini-ședințe foto, pe evenimente cu date fixe.
 * O oră nu poate fi rezervată de două ori (blocare la nivel de bază de date).
 * Emailuri: confirmare către client (cu „Adaugă în calendar” și link de anulare), notificare către voi, reamintire cu o zi înainte.
 * La fiecare rezervare, pentru fotograf: „Adaugă în Google Calendar” (ședința vine completată cu numele, telefonul, emailul, câte persoane vin, pachetul și observațiile) și „Trimite confirmarea pe WhatsApp” (se deschide WhatsApp la client cu mesajul gata scris). Sunt în emailul de rezervare nouă (deci și în copia de pe Telegram), în pagina rezervării, în lista de rezervări, în „Programul zilei” și în Dashboard.
-* Clientul își poate anula singur rezervarea; ora se eliberează automat.
+* Clientul își poate anula singur rezervarea; ora se eliberează automat. Opțional, o poate și muta singur pe altă oră liberă (Setări → „Schimbarea orei de către client”).
+* Listă de așteptare, opțională: la un eveniment complet, vizitatorul își lasă emailul și e anunțat când se eliberează o oră (Setări → „Listă de așteptare”).
+* Cereri GDPR: rezervările, cardurile cadou și înscrierile unui client intră în Unelte → Exportă / Șterge datele personale.
 * Rezervări adăugate manual (telefonic), confirmare manuală opțională.
 * „Programul zilei”: lista clienților pe ore, gata de printat, plus „Descarcă PDF” (ziua sau toate zilele).
 * Lista „Rezervări”: butoane „Descarcă PDF” și „Descarcă Excel” (.xlsx), cu filtrele active.
@@ -56,6 +58,73 @@ Rezervări pentru mini-ședințe foto, pe evenimente cu date fixe.
 Are nevoie de extensia PHP GD cu suport TrueType (prezentă pe majoritatea hostingurilor).
 
 == Istoric versiuni ==
+
+= 1.10.0 (2026-12-24) =
+Carduri cadou și coduri (corecturi):
+* Un card folosit integral se poate folosi din nou dacă rezervarea e anulată sau ștearsă. Înainte rămânea „Folosit”, deși banii erau pe el. Cardurile rămase așa din versiunile vechi apar în Dashboard, la „Carduri cadou de verificat”: tu alegi dacă le reactivezi.
+* Un cod scris fără „Aplică” nu mai e ignorat: la „Trimite rezervarea” se aplică, iar clientul vede noul total înainte să trimită.
+* Dacă schimbi prețul unui pachet în timp ce clientul completează, el vede noul preț înainte să rezerve.
+Rezervări și program (corecturi):
+* O rezervare mutată la o oră din afara programului (ex. 10:55) ocupă acum și orele peste care se suprapune. Înainte, acestea puteau fi rezervate de altcineva.
+* O rezervare anulată nu mai poate fi reactivată sau scoasă din coș peste rezervarea altui client, nici dacă ședințele doar se suprapun.
+* Dacă un client își mută sau anulează rezervarea cât timp o ai deschisă, salvarea ta nu îi mai dă schimbarea înapoi.
+* „Programul zilei”, PDF-ul și Dashboard-ul arată și rezervările de la ore sau din zile care nu sunt în program. Înainte lipseau din listă.
+* Zilele libere anuale care trec peste Anul Nou (ex. 24 decembrie – 2 ianuarie) sunt respectate în ambii ani.
+* Zilele unui eveniment nu se mai pierd la salvare dacă pagina nu s-a încărcat complet.
+* Limita de rezervări active recunoaște același telefon scris diferit (0722…, +40722…).
+* Evenimentele, cupoanele, rezervările și cardurile cadou: doar Editor și Administrator (înainte, și un Autor putea crea cupoane).
+Emailuri și Google Calendar:
+* Reamintirea care nu a putut fi trimisă se reîncearcă din oră în oră până la ședință și apare în Dashboard.
+* Emailurile unei rezervări pleacă și dacă serverul s-a oprit imediat după salvare (la următoarea rulare orară).
+* Clientul primește email când o rezervare anulată e reactivată și, dacă lași bifa, când îi schimbi data din pagina rezervării.
+* Dacă Google Calendar nu răspunde, rezervarea ajunge în calendar mai târziu, automat, fără dubluri. În Setări se vede câte modificări așteaptă.
+* Link nou pentru calendarul de pe iPhone și Outlook, în emailuri și după rezervare.
+Formularul:
+* Dacă se întrerupe conexiunea după „Trimite rezervarea”, clientul poate apăsa din nou fără să facă două rezervări. Dacă între timp a schimbat ceva, află ce s-a înregistrat de fapt.
+* Formularul nu mai rămâne gol dacă ora aleasă e luată de altcineva în timp ce clientul își scrie datele.
+* Mesaje clare când serverul nu răspunde și buton „Încearcă din nou”.
+* Greșelile de completare și codurile greșite nu mai consumă limita de rezervări pe oră.
+* Dacă schimbi pachetele în timp ce clientul completează, el alege din nou, nu rezervă alt pachet decât a văzut.
+* Se poate folosi doar cu tastatura și cu cititoare de ecran. Pe iPhone, pagina nu se mai mărește la atingerea unui câmp.
+Opțiuni noi, oprite implicit (Setări → Rezervări și emailuri):
+* „Schimbarea orei de către client”: clientul își mută singur rezervarea pe altă oră liberă, din linkul primit pe email, de cel mult 2 ori și până la termenul evenimentului.
+* „Listă de așteptare”: la un eveniment complet, vizitatorii își lasă emailul și sunt anunțați când se eliberează o oră.
+Altele:
+* Cereri GDPR prin Unelte → Exportă / Șterge datele personale. Rezervările trecute se anonimizează (suma rămâne), cele viitoare și cardurile valabile se păstrează.
+* Verificarea de versiuni noi merge și când GitHub limitează cererile de pe hosting, iar „Verifică update” spune rezultatul.
+* Actualizează întâi site-ul principal, apoi site-ul secundar. Versiunile diferite funcționează împreună, dar opțiunile noi apar după ce ambele au 1.10.0.
+
+= 1.9.12 (2026-12-02) =
+* Dashboard: cardul „Rezervări” arată totalul și, pe rânduri separate, rezervările viitoare și trecute. Cardul „Total încasări” arată „De încasat” și „Încasat” tot pe rânduri separate. Ambele acoperă toate zilele.
+
+= 1.9.11 (2026-12-02) =
+* Dashboard: sumele din cardul „Total rezervări” acoperă toate zilele evenimentelor alese (și cele trecute), indiferent de perioada selectată.
+
+= 1.9.10 (2026-12-02) =
+* Dashboard: cardul „Total rezervări” arată suma tuturor rezervărilor și, dedesubt, cât a mai rămas de încasat (ședințele care urmează) și cât s-a încasat (ședințele care au avut loc).
+
+= 1.9.9 (2026-12-02) =
+* Ore suprapuse: o oră ocupată la un eveniment apare ocupată și la celelalte evenimente din aceeași zi, dacă intervalele se suprapun (ținând cont de durata fiecăruia). În admin, la mutare sau la rezervare telefonică, apare doar un avertisment.
+* Rezervările online se fac pe rând (blocare la nivel de site): două cereri simultane nu mai pot folosi același card cadou, același cupon sau aceeași oră.
+* Card cadou: soldul se calculează mereu din rezervările active. Reactivarea unei rezervări anulate scade din nou suma; dacă soldul nu mai ajunge, rezervarea rămâne anulată. Mai multe rezervări cu același card: anularea oricăreia îi readuce banii. La actualizare, soldurile existente se recalculează o dată.
+* Cel mult 3 rezervări viitoare active pentru același email sau telefon (formularul public). Plafonul de cereri pe adresa reală a serverului e mai strict (80 pe oră în loc de 200), ca antetul site-ului secundar să nu mai poată fi folosit pentru sute de cereri; se poate mări cu filtrul stm_rate_ip_factor.
+* Dezinstalarea nu mai șterge datele, decât dacă bifezi „La ștergerea pluginului, șterge și toate datele” (Setări → Dezinstalare).
+* Dashboard, Programul zilei, exporturile, rezervările și cardurile cadou: doar pentru Editor și Administrator (nu Contributor sau Author).
+* Cheia Google Calendar se păstrează criptată în baza de date (cu cheile secrete din wp-config.php). Cheia existentă se criptează automat la actualizare.
+* Pluginul nu se mai actualizează automat; fiecare versiune nouă se instalează doar manual.
+* Setări: avertisment la trimiterea „imediată” a cardului cadou.
+
+= 1.9.8 (2026-11-27) =
+* Rezervări false: fiecare rezervare făcută de pe site păstrează adresa IP a vizitatorului (rândul „Adresă IP” din pagina rezervării), cu numărul de rezervări venite de la același IP.
+* Butonul „Blochează acest IP” oprește rezervările online de la acea adresă; vizitatorul vede un mesaj cu telefonul de contact. Lista și deblocarea sunt în Setări → IP-uri blocate.
+
+= 1.9.7 (2026-11-25) =
+* Dashboard: „Rezervări anulate” stă acum sub „Ocuparea pe zile”, închis (un rând pe care dai click). Se deschide singur doar când sunt anulări noi făcute de clienți.
+* Fiecare rezervare anulată are linkul „Șterge”, care o mută în coș (util pentru rezervările de test).
+
+= 1.9.6 (2026-11-25) =
+* Ședințe „protocol” (prieteni, parteneri): bifă nouă în pagina rezervării, plus acțiunea „Protocol” în lista „Rezervări” și în Dashboard. Ora rămâne ocupată în calendar, dar ședința nu se adună la „Încasări estimate”, la valorile din „Programul zilei” și apare cu 0 lei în export.
+* Rezervările protocol au eticheta „Protocol” în locul prețului, iar emailurile către client nu mai arată prețul.
 
 = 1.9.5 (2026-11-25) =
 * Dashboard: panou „Rezervări anulate”, cu rânduri roșii, cine a anulat (clientul sau tu) și când. Anulările făcute de clienți și nevăzute încă apar sus și se numără în bulina de pe meniu.
